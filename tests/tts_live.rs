@@ -17,7 +17,9 @@ async fn synthesizes_chinese_via_live_service() {
     .expect("live synthesis failed; check network/service availability");
 
     assert!(
-        audio.starts_with(b"ID3") || audio.starts_with(&[0xFF, 0xFB]) || audio.starts_with(&[0xFF, 0xF3]),
+        audio.starts_with(b"ID3")
+            || audio.starts_with(&[0xFF, 0xFB])
+            || audio.starts_with(&[0xFF, 0xF3]),
         "expected an MP3 stream, got {:02x?}...",
         &audio[..4.min(audio.len())]
     );

@@ -17,8 +17,8 @@ use common::{TestApp, TestResponse};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
 
 /// Deterministic payload returned by the mock readaloud server.
 const MOCK_AUDIO: &[u8] = b"ID3\x04\x00MOCK-EDGE-TTS-AUDIO\x00\x01\x02\xff";
@@ -114,7 +114,12 @@ async fn tts_contract() -> anyhow::Result<()> {
             &json!({"input": "hello", "voice": "alloy"}),
         )
         .await;
-    assert_eq!(legacy.status, StatusCode::NOT_FOUND, "body: {}", legacy.text());
+    assert_eq!(
+        legacy.status,
+        StatusCode::NOT_FOUND,
+        "body: {}",
+        legacy.text()
+    );
 
     // ------------------------------------------------------------------
     // Validation (first failure wins, mirroring the handler order).
@@ -187,7 +192,12 @@ async fn tts_contract() -> anyhow::Result<()> {
         &json!({"input": "hello", "voice": "en-US-EmmaMultilingualNeural", "speed": 1.5}),
     )
     .await;
-    assert_eq!(ok_custom.status, StatusCode::OK, "body: {}", ok_custom.text());
+    assert_eq!(
+        ok_custom.status,
+        StatusCode::OK,
+        "body: {}",
+        ok_custom.text()
+    );
     assert_eq!(ok_custom.body, MOCK_AUDIO);
 
     // Multi-chunk input: >4096 bytes forces several SSML requests, each

@@ -67,8 +67,7 @@ pub async fn text_to_speech(
     let request = request.unwrap_or_default();
 
     let prepared = validate(request, &state.cfg.tts)?;
-    let endpoint = (!state.cfg.tts.endpoint.is_empty())
-        .then_some(state.cfg.tts.endpoint.as_str());
+    let endpoint = (!state.cfg.tts.endpoint.is_empty()).then_some(state.cfg.tts.endpoint.as_str());
     synthesize(&prepared, endpoint).await
 }
 
@@ -109,7 +108,11 @@ fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<Prepa
         None => cfg.rate.clone(),
     };
 
-    Ok(PreparedTts { input: request.input, voice, rate })
+    Ok(PreparedTts {
+        input: request.input,
+        voice,
+        rate,
+    })
 }
 
 async fn synthesize(prepared: &PreparedTts, endpoint: Option<&str>) -> Result<Response, AppError> {
@@ -197,18 +200,12 @@ mod tests {
     #[test]
     fn speed_maps_to_ssml_rate() {
         let cfg = config();
-        let prepared = validate(
-            request(json!({"input": "hello", "speed": 1.5})),
-            &cfg,
-        )
-        .expect("valid");
+        let prepared =
+            validate(request(json!({"input": "hello", "speed": 1.5})), &cfg).expect("valid");
         assert_eq!(prepared.rate, "+50%");
 
-        let prepared = validate(
-            request(json!({"input": "hello", "speed": 0.75})),
-            &cfg,
-        )
-        .expect("valid");
+        let prepared =
+            validate(request(json!({"input": "hello", "speed": 0.75})), &cfg).expect("valid");
         assert_eq!(prepared.rate, "-25%");
     }
 

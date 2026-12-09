@@ -708,11 +708,7 @@ async fn check_redis_snapshot(app: &TestApp, note: &Value) -> anyhow::Result<()>
     Ok(())
 }
 
-async fn check_note(
-    app: &TestApp,
-    entry: &Value,
-    ctx: &Ctx,
-) -> anyhow::Result<()> {
+async fn check_note(app: &TestApp, entry: &Value, ctx: &Ctx) -> anyhow::Result<()> {
     let name = entry["name"].as_str().expect("note name");
     let note = load(entry["file"].as_str().expect("note file"));
 

@@ -74,7 +74,9 @@ fn muid() -> String {
 
 /// JavaScript-style date string the protocol expects in message headers.
 fn date_to_string() -> String {
-    chrono::Utc::now().format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)").to_string()
+    chrono::Utc::now()
+        .format("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)")
+        .to_string()
 }
 
 fn wss_url(endpoint: Option<&str>) -> String {
@@ -188,7 +190,9 @@ pub fn split_text(text: &str) -> Vec<String> {
             // than loop forever. Cannot happen with a 4096-byte window.
             split_at = 1;
         }
-        let chunk = String::from_utf8_lossy(&text[..split_at]).trim().to_string();
+        let chunk = String::from_utf8_lossy(&text[..split_at])
+            .trim()
+            .to_string();
         if !chunk.is_empty() {
             chunks.push(chunk);
         }
@@ -211,7 +215,9 @@ fn parse_headers(block: &[u8]) -> Vec<(String, String)> {
             let colon = line.iter().position(|&b| b == b':')?;
             Some((
                 String::from_utf8_lossy(&line[..colon]).into_owned(),
-                String::from_utf8_lossy(&line[colon + 1..]).trim().to_string(),
+                String::from_utf8_lossy(&line[colon + 1..])
+                    .trim()
+                    .to_string(),
             ))
         })
         .collect()
@@ -254,9 +260,9 @@ pub async fn synthesize_with(
                     audio.extend_from_slice(&bytes);
                     break;
                 }
-                Err(
-                    err @ (EdgeTtsError::ClosedBeforeAudio | EdgeTtsError::Connect(_)),
-                ) if attempt < MAX_ATTEMPTS => {
+                Err(err @ (EdgeTtsError::ClosedBeforeAudio | EdgeTtsError::Connect(_)))
+                    if attempt < MAX_ATTEMPTS =>
+                {
                     tracing::warn!(error = %err, attempt, "retrying TTS chunk after connection failure");
                 }
                 Err(err) => return Err(err),
@@ -276,10 +282,7 @@ async fn synthesize_chunk(
         .into_client_request()
         .map_err(EdgeTtsError::Connect)?;
     let headers = request.headers_mut();
-    headers.insert(
-        "Pragma",
-        "no-cache".parse().expect("static header value"),
-    );
+    headers.insert("Pragma", "no-cache".parse().expect("static header value"));
     headers.insert(
         "Cache-Control",
         "no-cache".parse().expect("static header value"),
@@ -296,7 +299,9 @@ async fn synthesize_chunk(
     );
     headers.insert(
         "Cookie",
-        format!("muid={}", muid()).parse().expect("static header value"),
+        format!("muid={}", muid())
+            .parse()
+            .expect("static header value"),
     );
 
     let (mut ws, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
@@ -307,9 +312,11 @@ async fn synthesize_chunk(
     ws.send(Message::Text(speech_config_message().into()))
         .await
         .map_err(EdgeTtsError::Connect)?;
-    ws.send(Message::Text(ssml_message(text_escaped, voice, rate).into()))
-        .await
-        .map_err(EdgeTtsError::Connect)?;
+    ws.send(Message::Text(
+        ssml_message(text_escaped, voice, rate).into(),
+    ))
+    .await
+    .map_err(EdgeTtsError::Connect)?;
 
     let mut audio = Vec::new();
     loop {
@@ -321,12 +328,9 @@ async fn synthesize_chunk(
         match message {
             Message::Text(text) => {
                 let bytes = text.as_bytes();
-                let split = bytes
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .ok_or(EdgeTtsError::UnexpectedResponse(
-                        "text message missing header terminator",
-                    ))?;
+                let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").ok_or(
+                    EdgeTtsError::UnexpectedResponse("text message missing header terminator"),
+                )?;
                 let headers = parse_headers(&bytes[..split]);
                 match header_path(&headers) {
                     Some("turn.end") => break,
@@ -411,7 +415,10 @@ mod tests {
 
     #[test]
     fn incompatible_control_characters_become_spaces() {
-        assert_eq!(remove_incompatible_characters("a\u{0}b\u{0b}c\u{1f}d"), "a b c d");
+        assert_eq!(
+            remove_incompatible_characters("a\u{0}b\u{0b}c\u{1f}d"),
+            "a b c d"
+        );
         assert_eq!(remove_incompatible_characters("正常\t文本"), "正常\t文本");
     }
 
@@ -441,7 +448,11 @@ mod tests {
 
     #[test]
     fn split_avoids_breaking_xml_entities() {
-        let text = format!("{}&amp;{}", "x".repeat(MAX_CHUNK_BYTES - 8), "y".repeat(100));
+        let text = format!(
+            "{}&amp;{}",
+            "x".repeat(MAX_CHUNK_BYTES - 8),
+            "y".repeat(100)
+        );
         let chunks = split_text(&text);
         for chunk in &chunks {
             assert!(!chunk.ends_with('&'));
@@ -452,8 +463,8 @@ mod tests {
     fn speech_config_payload_is_balanced_json() {
         let message = speech_config_message();
         let payload = message.split_once("\r\n\r\n").expect("header terminator").1;
-        let json: serde_json::Value =
-            serde_json::from_str(payload.trim_end()).expect("speech.config payload must be valid JSON");
+        let json: serde_json::Value = serde_json::from_str(payload.trim_end())
+            .expect("speech.config payload must be valid JSON");
         assert_eq!(
             json["context"]["synthesis"]["audio"]["outputFormat"],
             serde_json::json!("audio-24khz-48kbitrate-mono-mp3")
