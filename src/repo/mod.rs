@@ -3,6 +3,7 @@
 pub mod api_keys;
 pub mod categories;
 pub mod comments;
+pub mod html_ppts;
 pub mod pages;
 pub mod post_relations;
 pub mod posts;

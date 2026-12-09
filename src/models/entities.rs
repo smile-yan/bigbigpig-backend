@@ -205,6 +205,18 @@ pub struct RelationAdminRow {
     pub related_post_slug: Option<String>,
 }
 
+/// One row of `html_ppts` (see migrations/0005_html_ppts.sql). `content` is a
+/// complete self-contained HTML slide deck; `deleted_at` is filtered in SQL
+/// and never selected.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct HtmlPptRow {
+    pub id: u64,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub title: String,
+    pub content: Option<String>,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct CommentRow {
     pub id: u64,

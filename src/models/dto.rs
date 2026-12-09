@@ -14,7 +14,7 @@ use chrono_tz::Tz;
 use serde::Serialize;
 
 use super::entities::{
-    AdminPostSummaryRow, CategoryRow, CommentRow, PageRow, PostRow, PostSummaryRow,
+    AdminPostSummaryRow, CategoryRow, CommentRow, HtmlPptRow, PageRow, PostRow, PostSummaryRow,
     SubscriptionRow, TagRow, UserRow,
 };
 use super::go_time;
@@ -707,6 +707,61 @@ impl PostRelationDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct PostRelationListResponse {
     pub list: Vec<PostRelationDto>,
+    pub page: i64,
+    pub page_size: i64,
+    pub total: i64,
+}
+
+/// One HTML PPT deck with its full HTML content. Returned by the public
+/// `GET /api/html-ppts/{id}` (embedded player) and the admin single-deck GET;
+/// the deck HTML is authored by the admin, the same trust level as raw HTML
+/// in post bodies.
+#[derive(Debug, Clone, Serialize)]
+pub struct HtmlPptDto {
+    pub id: u64,
+    pub title: String,
+    pub content: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl HtmlPptDto {
+    pub fn from_row(row: HtmlPptRow, tz: Tz) -> Self {
+        Self {
+            id: row.id,
+            title: row.title,
+            content: row.content.unwrap_or_default(),
+            created_at: go_time::format_opt(row.created_at, tz),
+            updated_at: go_time::format_opt(row.updated_at, tz),
+        }
+    }
+}
+
+/// Deck card for `GET /api/admin/html-ppts`: no `content`, a deck can be a
+/// large self-contained HTML file and the management table only needs metadata.
+#[derive(Debug, Clone, Serialize)]
+pub struct HtmlPptSummaryDto {
+    pub id: u64,
+    pub title: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl HtmlPptSummaryDto {
+    pub fn from_row(row: HtmlPptRow, tz: Tz) -> Self {
+        Self {
+            id: row.id,
+            title: row.title,
+            created_at: go_time::format_opt(row.created_at, tz),
+            updated_at: go_time::format_opt(row.updated_at, tz),
+        }
+    }
+}
+
+/// `GET /api/admin/html-ppts`: same envelope as the admin post list.
+#[derive(Debug, Clone, Serialize)]
+pub struct HtmlPptListResponse {
+    pub list: Vec<HtmlPptSummaryDto>,
     pub page: i64,
     pub page_size: i64,
     pub total: i64,

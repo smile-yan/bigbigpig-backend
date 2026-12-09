@@ -7,15 +7,15 @@ pub mod go_time;
 pub use dto::{
     AdminCommentListResponse, AdminPostListResponse, AdminPostSummaryDto,
     AdminPostSummaryListResponse, ApiKeyDto, AvatarResponse, CategoryCountDto, CategoryDto,
-    CommentDto, LoginResponse, MessageResponse, NotifyResponse, PageDto, PageListResponse,
-    PostDateCountDto, PostDto, PostRelationDto, PostRelationListResponse, PostSummaryCategoryDto,
-    PostSummaryDto, PostSummaryTagDto, PublicPostListResponse, PublicPostSummaryListResponse,
-    RelatedPostListResponse, SearchCategoryDto, SearchResponse, SearchResultDto, SearchTagDto,
-    SubscriptionDto, SubscriptionListResponse, TagCountDto, TagDto, UserDto, UserListResponse,
-    UserSummary,
+    CommentDto, HtmlPptDto, HtmlPptListResponse, HtmlPptSummaryDto, LoginResponse, MessageResponse,
+    NotifyResponse, PageDto, PageListResponse, PostDateCountDto, PostDto, PostRelationDto,
+    PostRelationListResponse, PostSummaryCategoryDto, PostSummaryDto, PostSummaryTagDto,
+    PublicPostListResponse, PublicPostSummaryListResponse, RelatedPostListResponse,
+    SearchCategoryDto, SearchResponse, SearchResultDto, SearchTagDto, SubscriptionDto,
+    SubscriptionListResponse, TagCountDto, TagDto, UserDto, UserListResponse, UserSummary,
 };
 pub use entities::{
-    AdminPostSummaryRow, ApiKeyRow, CategoryCountRow, CategoryRow, CommentRow, PageRow,
+    AdminPostSummaryRow, ApiKeyRow, CategoryCountRow, CategoryRow, CommentRow, HtmlPptRow, PageRow,
     PostContentPreviewRow, PostDateCountRow, PostRow, PostSummaryRow, PostSummaryTagRow,
     PostTagRow, RelatedSummaryRow, RelationAdminRow, RelationRow, SubscriptionRow, TagCountRow,
     TagRow, UserRow,

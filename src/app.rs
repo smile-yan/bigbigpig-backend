@@ -124,6 +124,24 @@ pub fn build_router(state: SharedState) -> Router {
             "/comments/_id/{id}/reject",
             post(handlers::comments::reject_comment),
         )
+        // HTML PPT decks (management; the public deck fetch is unauthenticated
+        // below so embedded players can load). Deck bodies can exceed the 2 MiB
+        // JSON default, so the cap is lifted and enforced manually in the
+        // handler. The DELETE on the `_id` path requires an admin JWT: the
+        // token path of the middleware only accepts GET/POST/PUT.
+        .route(
+            "/html-ppts",
+            get(handlers::html_ppts::get_admin_html_ppts)
+                .post(handlers::html_ppts::create_html_ppt)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/html-ppts/_id/{id}",
+            get(handlers::html_ppts::get_admin_html_ppt)
+                .put(handlers::html_ppts::update_html_ppt)
+                .delete(handlers::html_ppts::delete_html_ppt)
+                .layer(DefaultBodyLimit::disable()),
+        )
         .route_layer(middleware::from_fn_with_state(
             admin_content_state,
             admin_or_api_key_middleware,
@@ -205,6 +223,9 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/comments", get(handlers::comments::get_comments))
         .route("/subscribe", post(handlers::subscriptions::subscribe))
         .route("/unsubscribe", get(handlers::subscriptions::unsubscribe))
+        // HTML PPT deck fetch for the embedded player; decks are admin-authored
+        // content and carry no draft state, so no auth is required.
+        .route("/html-ppts/{id}", get(handlers::html_ppts::get_html_ppt))
         .merge(pages_public)
         .merge(auth_group)
         .nest("/admin", admin_group)
