@@ -29,6 +29,12 @@ ignore = [
     # tracked as a separate follow-up in docs/security-checklist.md.
     "RUSTSEC-2026-0543",
     "RUSTSEC-2026-0555",
+    # Unreachable: the vulnerable AVX-512 code is in curve25519-dalek's
+    # optional `simd` backend, which is never compiled (only `alloc`,
+    # `digest`, `precomputed-tables` are enabled), and the service only
+    # signs/verifies HS256, so ed25519-dalek is never exercised. No patched
+    # 4.x release exists; 5.x needs a jsonwebtoken major bump.
+    "RUSTSEC-2026-0620",
 ]
 yanked = "deny"
 

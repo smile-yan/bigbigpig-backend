@@ -17,5 +17,13 @@
 #   service uses MySQL only and never compiles or links SQLite. sqlx 0.9.0
 #   constrains the driver to `>=0.30.1, <0.38.0`, so the patched 0.39.x
 #   cannot be selected until sqlx widens that range.
+# - RUSTSEC-2026-0620 (curve25519-dalek AVX-512 scalar multiplication): the
+#   vulnerable code lives in the optional `simd` backend, which is never
+#   compiled here — the only features enabled are `alloc`, `digest`, and
+#   `precomputed-tables` (check with `cargo tree -i curve25519-dalek -e
+#   features`). The only in-tree consumer is jsonwebtoken's `rust_crypto`
+#   backend, and the service only signs and verifies HS256, so the ed25519
+#   code path is never exercised. The 4.x series has no patched release and
+#   5.x is only reachable via a jsonwebtoken major bump.
 [advisories]
-ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0459"]
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0387", "RUSTSEC-2026-0459", "RUSTSEC-2026-0620"]
