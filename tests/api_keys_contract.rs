@@ -453,7 +453,7 @@ async fn token_cannot_delete_or_touch_admin_only_routes() -> anyhow::Result<()> 
         (Method::PUT, "/api/user".to_string()),
         (Method::POST, "/api/upload-avatar".to_string()),
         (Method::POST, "/api/comments".to_string()),
-        (Method::POST, "/v1/audio/speech".to_string()),
+        (Method::POST, "/api/tts".to_string()),
         (Method::GET, "/api/admin/not-a-route".to_string()),
     ];
 

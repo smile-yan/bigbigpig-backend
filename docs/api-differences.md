@@ -69,7 +69,9 @@
 
 以下内容在重放测试中逐字段一致，无需前端/调用方改动：
 
-- 43 个 Go 基线端点（含 `/api/hello`、`/uploads/*`、`/v1/audio/speech`）的路径、方法与认证层级；
+- 43 个 Go 基线端点（含 `/api/hello`、`/uploads/*`）的路径、方法与认证层级
+  （`/v1/audio/speech` 已被本地 edge-tts 的 `POST /api/tts` 取代，属有意偏离）；
+  
   新增的 `GET /api/posts/dates`、`GET /api/posts/summary` 见第 3 节。
 - 成功响应形状：列表 `{list,total,page[,page_size]}`、分类/标签/评论裸数组、详情裸对象；
   **没有** `{data:...}` 包装。

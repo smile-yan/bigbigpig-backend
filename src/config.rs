@@ -107,15 +107,6 @@ impl AppConfig {
             );
         }
 
-        let tts_configured = !self.tts.base_url.is_empty() && !self.tts.api_key.is_empty();
-        if !tts_configured {
-            if self.tts.base_url.is_empty() && self.tts.api_key.is_empty() {
-                tracing::debug!("TTS service is not configured");
-            } else {
-                tracing::warn!("TTS configuration is incomplete; /v1/audio/speech will return 500");
-            }
-        }
-
         if self.admin_emails.is_empty() {
             tracing::warn!("admin_emails is empty; admin email rate-limit bypass is disabled");
         }
@@ -249,12 +240,26 @@ impl Default for UploadConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TtsConfig {
-    pub base_url: String,
-    pub api_key: String,
-    pub default_model: String,
+    /// Full edge-tts voice name, e.g. `zh-CN-XiaoxiaoNeural`.
+    pub voice: String,
+    /// SSML prosody rate used when the request does not pass `speed`.
+    pub rate: String,
+    /// Override the WebSocket endpoint ("wss://…/edge/v1"). Empty means the
+    /// Microsoft consumer endpoint; set for contract tests with a mock server.
+    pub endpoint: String,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            voice: "zh-CN-XiaoxiaoNeural".to_string(),
+            rate: "+0%".to_string(),
+            endpoint: String::new(),
+        }
+    }
 }
 
 /// Search switches. `fallback_like` is the Phase 5 escape hatch: when the
@@ -349,14 +354,11 @@ fn apply_env_overrides_with(cfg: &mut AppConfig, get: impl Fn(&str) -> Option<St
     if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_JWT_SECRET") {
         cfg.jwt.secret = value;
     }
-    if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_TTS_BASE_URL") {
-        cfg.tts.base_url = value;
+    if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_TTS_VOICE") {
+        cfg.tts.voice = value;
     }
-    if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_TTS_API_KEY") {
-        cfg.tts.api_key = value;
-    }
-    if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_TTS_DEFAULT_MODEL") {
-        cfg.tts.default_model = value;
+    if let Some(value) = non_empty(&get, "SMILEYAN_BACKEND_TTS_RATE") {
+        cfg.tts.rate = value;
     }
     cfg.dev_token = non_empty(&get, "SMILEYAN_BACKEND_DEV_TOKEN");
 }
@@ -418,7 +420,7 @@ mod tests {
             "SMILEYAN_BACKEND_DB_PASSWORD" => Some(String::new()),
             "SMILEYAN_BACKEND_REDIS_USERNAME" => Some("app".to_string()),
             "SMILEYAN_BACKEND_JWT_SECRET" => Some("secret".to_string()),
-            "SMILEYAN_BACKEND_TTS_BASE_URL" => Some("http://tts".to_string()),
+            "SMILEYAN_BACKEND_TTS_VOICE" => Some("zh-CN-YunxiNeural".to_string()),
             "SMILEYAN_BACKEND_DEV_TOKEN" => Some("dev-token".to_string()),
             _ => None,
         };
@@ -429,8 +431,7 @@ mod tests {
         assert_eq!(cfg.database.password, "");
         assert_eq!(cfg.redis.username, "app");
         assert_eq!(cfg.jwt.secret, "secret");
-        assert_eq!(cfg.tts.base_url, "http://tts");
-        assert_eq!(cfg.tts.api_key, "");
+        assert_eq!(cfg.tts.voice, "zh-CN-YunxiNeural");
         assert_eq!(cfg.dev_token.as_deref(), Some("dev-token"));
     }
 

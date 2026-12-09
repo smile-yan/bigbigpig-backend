@@ -1,6 +1,7 @@
 //! Domain services used by the HTTP handlers.
 
 pub mod api_key;
+pub mod edge_tts;
 pub mod email;
 pub mod markdown;
 pub mod params;

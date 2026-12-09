@@ -77,6 +77,14 @@ sha2 = "0.10"
 url = "2"
 async-trait = "0.1.92"
 chrono-tz = "0.10.4"
+# Edge TTS speaks the readaloud WebSocket protocol directly; like reqwest it is
+# built without a bundled TLS provider so the musl static build stays aws-lc-rs
+# free (the ring provider is installed process-wide in `AppState::connect_with`).
+tokio-tungstenite = { version = "0.26", default-features = false, features = [
+    "connect",
+    "rustls-tls-webpki-roots",
+] }
+base64 = "0.22"
 
 [dev-dependencies]
 # testcontainers-modules 0.15 requires testcontainers 0.27; pin both together.
@@ -85,7 +93,6 @@ testcontainers-modules = { version = "0.15", features = ["mysql", "redis"] }
 wiremock = "0.6"
 insta = { version = "1.49", features = ["json"] }
 http-body-util = "0.1"
-base64 = "0.22"
 # Cross-process lock so parallel test binaries do not start a dozen MySQL/Redis
 # containers at once (see tests/common/mod.rs).
 fs4 = "0.13"

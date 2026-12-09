@@ -1,10 +1,13 @@
 //! Phase 7 full contract replay.
 //!
 //! Replays every fixture captured from the frozen Go baseline
-//! (`tests/fixtures/contract/index.json`, 172 HTTP cases + 8 emails + 13
-//! notes) in capture order against the Rust router, using the same
-//! deterministic seed, the same fixed JWT claims, a recording mailer and a
-//! local TTS upstream that mimics `scripts/lib/mock_tts.py`.
+//! (`tests/fixtures/contract/index.json`, 152 HTTP cases + 8 emails + notes)
+//! in capture order against the Rust router, using the same deterministic
+//! seed, the same fixed JWT claims and a recording mailer.
+//!
+//! The TTS fixtures were dropped when `/v1/audio/speech` (OpenAI-compatible
+//! proxy) was replaced by local edge-tts synthesis at `/api/tts`; the new
+//! endpoint is covered by `tests/tts_contract.rs` instead.
 //!
 //! Responses are normalized with the same rules as the capture harness
 //! (timestamps, JWTs, 32-hex tokens, random slugs, the Q6 excerpt) and then
@@ -19,9 +22,8 @@
 mod common;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
@@ -30,18 +32,8 @@ use common::{TestApp, TestResponse};
 use jsonwebtoken::Algorithm;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 const BOUNDARY: &str = "----smileyan-capture-boundary";
-const TTS_KEY: &str = "test-tts-key";
-const TTS_MODEL: &str = "tts-capture";
-
-/// Same bytes as `scripts/lib/mock_tts.py` and `tests/tts_contract.rs`.
-const BINARY_BODY: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00CAPTURE-AUDIO\x00\x01\x02\xff";
-const SSE_TEXT: &str = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"QUJD\"}\n\n\
-data: {\"type\":\"speech.audio.delta\",\"audio\":\"REVG\"}\n\n\
-data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}\n\n";
 const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 static JWT_RE: LazyLock<Regex> =
@@ -64,115 +56,6 @@ fn load(relative: &str) -> Value {
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     serde_json::from_str(&raw)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
-}
-
-// ---------------------------------------------------------------------------
-// TTS upstream: a minimal HTTP/1.1 server equivalent to `mock_tts.py`.
-// ---------------------------------------------------------------------------
-
-struct TtsUpstream {
-    addr: SocketAddr,
-    bodies: Arc<Mutex<Vec<Value>>>,
-}
-
-impl TtsUpstream {
-    async fn start() -> anyhow::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let recorded = bodies.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let recorded = recorded.clone();
-                tokio::spawn(async move {
-                    let _ = serve_tts(stream, recorded).await;
-                });
-            }
-        });
-        Ok(Self { addr, bodies })
-    }
-
-    fn uri(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    fn last_body(&self) -> Value {
-        self.bodies
-            .lock()
-            .unwrap()
-            .last()
-            .cloned()
-            .expect("a TTS upstream request was recorded")
-    }
-}
-
-async fn serve_tts(mut stream: TcpStream, recorded: Arc<Mutex<Vec<Value>>>) -> std::io::Result<()> {
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let header_end = loop {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(());
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position + 4;
-        }
-    };
-
-    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-    let content_length = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-
-    while buffer.len() < header_end + content_length {
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-    }
-
-    let body_bytes = &buffer[header_end..(header_end + content_length).min(buffer.len())];
-    let body: Value = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
-    recorded.lock().unwrap().push(body.clone());
-
-    let input = body.get("input").and_then(Value::as_str).unwrap_or("");
-    if input == "TRIGGER_DROP" {
-        // Close without any response, like the capture mock.
-        return Ok(());
-    }
-
-    let (status, content_type, payload) = match input {
-        "TRIGGER_ERROR_400" => (
-            "400 Bad Request",
-            "application/json",
-            br#"{"error": "mock bad request"}"#.to_vec(),
-        ),
-        "TRIGGER_ERROR_500" => (
-            "500 Internal Server Error",
-            "application/json",
-            br#"{"error": "mock internal error"}"#.to_vec(),
-        ),
-        _ if body.get("stream_format").and_then(Value::as_str) == Some("sse") => {
-            ("200 OK", "text/event-stream", SSE_TEXT.as_bytes().to_vec())
-        }
-        _ => ("200 OK", "audio/mpeg", BINARY_BODY.to_vec()),
-    };
-
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&payload).await?;
-    stream.flush().await
 }
 
 // ---------------------------------------------------------------------------
@@ -471,23 +354,6 @@ fn adjust_expected(name: &str, expected: &mut Value) {
             expected["json"] = json!({"avatar": "/uploads/avatars/2_capture-avatar.jpeg"});
         }
 
-        // Q11: 1366 CJK characters are 4098 bytes but only 1366 characters.
-        "tts_input_cjk_byte_quirk" => {
-            expected["status"] = json!(200);
-            expected["headers"] = json!({"content-type": "application/octet-stream"});
-            expected
-                .as_object_mut()
-                .expect("response object")
-                .remove("empty");
-            expected
-                .as_object_mut()
-                .expect("response object")
-                .remove("json");
-            expected["body_base64"] =
-                json!(base64::engine::general_purpose::STANDARD.encode(BINARY_BODY));
-            expected["body_bytes"] = json!(BINARY_BODY.len());
-        }
-
         _ => {}
     }
 }
@@ -624,8 +490,6 @@ async fn send_case(
         Body::from(serde_json::to_vec(&json_body)?)
     } else if request.get("multipart").is_some() {
         Body::from(multipart_body(name))
-    } else if name == "tts_invalid_json" {
-        Body::from(r#"{"input":"#)
     } else {
         Body::empty()
     };
@@ -846,7 +710,6 @@ async fn check_redis_snapshot(app: &TestApp, note: &Value) -> anyhow::Result<()>
 
 async fn check_note(
     app: &TestApp,
-    upstream: &TtsUpstream,
     entry: &Value,
     ctx: &Ctx,
 ) -> anyhow::Result<()> {
@@ -916,25 +779,6 @@ async fn check_note(
                 "notify response changed"
             );
         }
-        name if name.starts_with("tts_upstream_") => {
-            assert_eq!(
-                note["authorization_present"],
-                json!(true),
-                "{name}: upstream call was not authenticated"
-            );
-            assert_eq!(
-                note["authorization_scheme"],
-                json!("Bearer"),
-                "{name}: wrong authorization scheme"
-            );
-            let actual = upstream.last_body();
-            assert_json_equal(
-                name,
-                &normalize(&note["body"]),
-                &normalize(&actual),
-                ".body",
-            );
-        }
         _ => {}
     }
     Ok(())
@@ -946,13 +790,7 @@ async fn check_note(
 
 #[tokio::test]
 async fn contract_full_replay_matches_go_baseline() -> anyhow::Result<()> {
-    let upstream = TtsUpstream::start().await?;
-    let app = TestApp::start_with(|cfg| {
-        cfg.tts.base_url = upstream.uri();
-        cfg.tts.api_key = TTS_KEY.to_string();
-        cfg.tts.default_model = TTS_MODEL.to_string();
-    })
-    .await?;
+    let app = TestApp::start().await?;
 
     let tokens = Tokens::build(&app);
     let index = load("index.json");
@@ -983,16 +821,16 @@ async fn contract_full_replay_matches_go_baseline() -> anyhow::Result<()> {
                 emails += 1;
             }
             "note" => {
-                check_note(&app, &upstream, entry, &ctx).await?;
+                check_note(&app, entry, &ctx).await?;
                 notes += 1;
             }
             other => panic!("unknown fixture kind {other}"),
         }
     }
 
-    assert_eq!(http_cases, 172, "all captured HTTP cases were replayed");
+    assert_eq!(http_cases, 153, "all captured HTTP cases were replayed");
     assert_eq!(emails, 8, "all captured emails were checked");
-    assert_eq!(notes, 13, "all captured notes were checked");
+    assert_eq!(notes, 8, "all captured notes were checked");
     assert!(
         ctx.new_user_token.is_some(),
         "login_new_user did not return a token"

@@ -90,7 +90,6 @@ Go 基线的路径全部存在于 `routes/routes.go`，没有调用未注册端�
 | POST | `/api/subscribe` | 订阅入口不在当前 Vue 应用 |
 | GET | `/api/unsubscribe` | 邮件链接直接访问 |
 | POST | `/api/upload-avatar` | 模板中无 `<el-upload>`，属于死代码 |
-| POST | `/v1/audio/speech` | Post.vue 使用浏览器 `speechSynthesis` |
 | GET | `/api/admin/posts/slug/:slug` | 未使用 |
 | GET | `/api/admin/posts` | 列表改用 `/api/admin/posts/summary`；完整正文版本仅保留给契约测试/外部调用 |
 | POST | `/api/admin/posts/_id/:id/restore` | 未使用 |
@@ -151,3 +150,12 @@ Go 基线的路径全部存在于 `routes/routes.go`，没有调用未注册端�
 | F3 | 头像上传 UI 不存在，`handleAvatarSuccess` 是死代码 | `App.vue:197-199,382-399` |
 | F4 | 开发代理只覆盖 `/api`，`/v1`、`/uploads` 未代理 | `vite.config.js:19-27` |
 | F5 | 前端把 `highlights?.[0]` 当摘要兜底，但后端从未返回 | `Home.vue:38` |
+
+
+## 语音朗读（edge-tts）
+
+文章页朗读按钮（`Post.vue`）调用 `POST /api/tts`（Bearer JWT），后端直连微软
+Edge TTS 合成 MP3。前端按句子把正文切成 ≤1800 字的小块串行请求，块到达后即
+用 `Audio` 顺序播放（首句秒开，避免长请求超时）；按钮状态为
+加载中（转圈）/ 播放中（■ 可停止）。旧端点 `POST /v1/audio/speech`
+（OpenAI 兼容代理）已被 `/api/tts` 取代并移除。

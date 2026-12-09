@@ -396,7 +396,7 @@
 
 | 方法 | 路径 | 认证 | 行为 |
 |---|---|---|---|
-| POST | `/v1/audio/speech` | Bearer JWT（Auth，不要求 Admin） | OpenAI 兼容 TTS 代理；请求校验 → 上游 `POST {base_url}/v1/audio/speech` → 二进制或 SSE 透传 |
+| ~~POST `/v1/audio/speech`~~ | — | — | **已移除**：该端点从未被前端可达（`/v1` 不在反代范围内），由 `POST /api/tts`（本地 edge-tts 合成）取代，见“edge-tts 替换”一节 |
 | POST | `/api/upload-avatar` | Bearer JWT | 头像上传；代码移到 `handlers/uploads.rs`，行为与 Phase 2 一致 |
 | GET | `/uploads/*` | 无 | `ServeDir` 提供上传目录；不列目录，缺失文件 404 |
 
@@ -514,8 +514,8 @@ Vite dev server（5173）→ Rust（8080，真实 MySQL/Redis/MailHog）用真�
 4. 评论提交（pending）→ 管理后台审核通过 → 公共文章页显示；
 5. 搜索新文章命中；`/api/search` 的列表/`total` 正常。
 
-TTS：前端使用浏览器 `speechSynthesis`，没有调用 `/v1/audio/speech`；该端点由
-`tests/tts_contract.rs`（wiremock 二进制/SSE/错误）与全量夹具覆盖。
+TTS：前端使用浏览器 `speechSynthesis`，没有调用 `/v1/audio/speech`；该端点原由
+契约测试与全量夹具覆盖。
 
 ### 11.6 测试稳定性修复
 
@@ -638,3 +638,22 @@ TTS：前端使用浏览器 `speechSynthesis`，没有调用 `/v1/audio/speech`�
 并行发起（与首页一致），不再 `await` 分类/标签后再拉文章列表。
 
 回滚：前端改回 `/api/admin/posts` 即可；后端新增路由为增量，可保留。
+
+
+### edge-tts 替换（2026-12）
+
+**背景**：文章朗读原使用浏览器 `speechSynthesis`，中文音色质量差；后端原有的
+`/v1/audio/speech` 是 OpenAI 兼容代理，但注册在 `/v1` 前缀下，前端（只走
+`/api`，dev 由 Vite 代理、生产由 Nginx 反代）从未可达，也没有其他调用方。
+
+**决定**：
+1. 后端新增 `services/edge_tts`（Rust 原生实现微软 readaloud WebSocket 协议，
+   含 Sec-MS-GEC v2 token，与 `rany2/edge-tts` 参考实现逐位一致），删除
+   OpenAI 代理转发逻辑与 `tts.base_url/api_key/default_model` 配置。
+2. 新端点 `POST /api/tts`（Auth 组，JWT；API 令牌被拒），请求
+   `{input, voice?, speed?}`，input 上限放宽到 100000 字符，返回 `audio/mpeg`；
+   长文本服务端按 ≤4096 字节分块顺序合成并拼接。
+3. 前端 `Post.vue` 改为按 ≤1800 字分块请求、流式队列播放。
+4. 旧 `/v1` 组整体移除；相关契约夹具（20 个用例）删除，由
+   `tests/tts_contract.rs`（本地 mock WebSocket 服务器）覆盖；
+   `tests/tts_live.rs`（`--ignored`）可对真实服务冒烟。

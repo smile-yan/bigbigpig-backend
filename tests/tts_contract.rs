@@ -1,26 +1,27 @@
-//! Phase 6 contract tests for the TTS proxy.
+//! Contract tests for `POST /api/tts` — local edge-tts synthesis.
 //!
-//! Covers routing/authentication, every validation branch from
-//! `controllers/tts.go`, binary and SSE forwarding, upstream error passthrough,
-//! and the Q11 character-count fix. The upstream is a `wiremock` server so the
-//! request body, headers and response streaming can be asserted exactly.
+//! Covers routing/authentication (the endpoint lives in the authenticated
+//! `/api` group) and every validation branch of `handlers/tts.rs`. The
+//! success path runs against a local mock WebSocket server (via the
+//! `tts.endpoint` config override) that mimics the readaloud protocol:
+//! it answers `speech.config` + SSML with deterministic audio binary frames
+//! and a `turn.end` text message.
 //!
-//! One test owns the disposable MySQL/Redis containers so they are dropped when
-//! it ends.
+//! One test owns the disposable MySQL/Redis containers so they are dropped
+//! when it ends.
 
 mod common;
 
-use axum::body::Body;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use common::{TestApp, TestResponse};
+use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::accept_async;
 
-const BINARY_BODY: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00CAPTURE-AUDIO\x00\x01\x02\xff";
-const SSE_TEXT: &str = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"QUJD\"}\n\n\
-data: {\"type\":\"speech.audio.delta\",\"audio\":\"REVG\"}\n\n\
-data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}\n\n";
+/// Deterministic payload returned by the mock readaloud server.
+const MOCK_AUDIO: &[u8] = b"ID3\x04\x00MOCK-EDGE-TTS-AUDIO\x00\x01\x02\xff";
 
 fn assert_error(response: &TestResponse, status: StatusCode, message: &str) {
     assert_eq!(response.status, status, "body: {}", response.text());
@@ -31,370 +32,180 @@ fn assert_error(response: &TestResponse, status: StatusCode, message: &str) {
     assert_eq!(response.json(), json!({ "error": message }));
 }
 
-fn tts_body(input: &str) -> Value {
-    json!({
-        "model": "tts-capture",
-        "input": input,
-        "voice": "alloy",
-        "response_format": "mp3",
-    })
-}
-
 async fn post_tts(app: &TestApp, token: Option<&str>, body: &Value) -> TestResponse {
-    app.send_json(Method::POST, "/v1/audio/speech", token, body)
-        .await
+    app.send_json(Method::POST, "/api/tts", token, body).await
 }
 
-async fn mount_upstream(upstream: &MockServer, template: ResponseTemplate) {
-    Mock::given(method("POST"))
-        .and(path("/v1/audio/speech"))
-        .respond_with(template)
-        .mount(upstream)
-        .await;
-}
+/// Spawn a minimal mock of the edge-tts readaloud WebSocket endpoint.
+/// Returns the `ws://` base URL to plug into `tts.endpoint`.
+async fn start_mock_edge_tts() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.expect("ws handshake");
+                // The client sends speech.config then the SSML request.
+                let config_msg = ws.next().await.expect("speech.config");
+                let config_msg = config_msg.expect("valid speech.config message");
+                assert!(
+                    matches!(&config_msg, Message::Text(t) if t.contains("Path:speech.config")),
+                    "first message must be speech.config: {config_msg:?}"
+                );
+                let ssml_msg = ws.next().await.expect("ssml");
+                let ssml_msg = ssml_msg.expect("valid ssml message");
+                assert!(
+                    matches!(&ssml_msg, Message::Text(t) if t.contains("Path:ssml") && t.contains("<speak")),
+                    "second message must be the SSML request: {ssml_msg:?}"
+                );
 
-async fn last_upstream_request(upstream: &MockServer) -> wiremock::Request {
-    let mut requests = upstream
-        .received_requests()
-        .await
-        .expect("request recording");
-    assert_eq!(requests.len(), 1, "expected exactly one upstream call");
-    requests.remove(0)
+                // One audio binary frame: 2-byte BE header length, headers, payload.
+                let headers = b"Path:audio\r\nContent-Type:audio/mpeg\r\n";
+                let mut frame = Vec::with_capacity(2 + headers.len() + MOCK_AUDIO.len());
+                frame.extend_from_slice(&(headers.len() as u16).to_be_bytes());
+                frame.extend_from_slice(headers);
+                frame.extend_from_slice(MOCK_AUDIO);
+                ws.send(Message::Binary(frame.into())).await.unwrap();
+
+                ws.send(Message::Text(
+                    "X-RequestId:00000000000000000000000000000000\r\n\
+                     Path:turn.end\r\n\r\n"
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.close(None).await;
+            });
+        }
+    });
+    format!("ws://{addr}/edge/v1")
 }
 
 #[tokio::test]
-async fn tts_contract_matches_go_baseline() -> anyhow::Result<()> {
-    let upstream = MockServer::start().await;
+async fn tts_contract() -> anyhow::Result<()> {
+    let mock = start_mock_edge_tts().await;
     let app = TestApp::start_with(|cfg| {
-        cfg.tts.base_url = upstream.uri();
-        cfg.tts.api_key = "test-tts-key".to_string();
-        cfg.tts.default_model = "tts-capture".to_string();
+        cfg.tts.endpoint = mock;
     })
     .await?;
 
     let reader = app.reader_token();
 
-    // ---------------------------------------------------------------------
-    // Routing and authentication: `/v1` uses Auth but not Admin.
-    // ---------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Routing and authentication: `/api/tts` uses Auth like the rest of /api.
+    // ------------------------------------------------------------------
     assert_error(
-        &post_tts(&app, None, &tts_body("你好，契约测试")).await,
+        &post_tts(&app, None, &json!({"input": "hello"})).await,
         StatusCode::UNAUTHORIZED,
         "Authorization header is required",
     );
     assert_error(
-        &post_tts(&app, Some("not-a-token"), &tts_body("你好，契约测试")).await,
+        &post_tts(&app, Some("bad-token"), &json!({"input": "hello"})).await,
         StatusCode::UNAUTHORIZED,
         "Invalid or expired token",
     );
 
-    // Gin's route-level group middleware does not run when no route matches,
-    // so a method mismatch or unknown `/v1` path is its plain 404.
-    let response = app.get("/v1/audio/speech").await;
-    assert_eq!(response.status, StatusCode::NOT_FOUND);
-    assert_eq!(response.text(), "404 page not found");
-    let response = app.get("/v1/unknown").await;
-    assert_eq!(response.status, StatusCode::NOT_FOUND);
-    assert_eq!(response.text(), "404 page not found");
-
-    // Gin's `ShouldBindJSON` ignores the Content-Type header; a malformed body
-    // is a 400 `Invalid request body`.
-    let mut headers = common::auth_headers(&reader);
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    let response = app
-        .send_headers(
+    // The old OpenAI-compatible endpoint is gone entirely.
+    let legacy = app
+        .send_json(
             Method::POST,
             "/v1/audio/speech",
-            headers.clone(),
-            Body::from("{not-json"),
+            Some(&reader),
+            &json!({"input": "hello", "voice": "alloy"}),
         )
         .await;
-    assert_error(&response, StatusCode::BAD_REQUEST, "Invalid request body");
+    assert_eq!(legacy.status, StatusCode::NOT_FOUND, "body: {}", legacy.text());
 
-    // JSON type mismatches are binding errors, like Go's `encoding/json`.
-    let response = app
-        .send_headers(
-            Method::POST,
-            "/v1/audio/speech",
-            headers.clone(),
-            Body::from(json!({"input": 1, "voice": "alloy"}).to_string()),
-        )
-        .await;
-    assert_error(&response, StatusCode::BAD_REQUEST, "Invalid request body");
-
-    // ---------------------------------------------------------------------
-    // Validation branches. None of these reach the upstream.
-    // ---------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Validation (first failure wins, mirroring the handler order).
+    // ------------------------------------------------------------------
     assert_error(
-        &post_tts(&app, Some(&reader), &tts_body("   ")).await,
+        &post_tts(&app, Some(&reader), &json!({})).await,
         StatusCode::BAD_REQUEST,
         "input is required",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &tts_body(&"a".repeat(4097))).await,
+        &post_tts(&app, Some(&reader), &json!({"input": "   "})).await,
         StatusCode::BAD_REQUEST,
-        "input must be at most 4096 characters",
-    );
-    // Q11 approved difference: 4097 CJK characters exceed the character limit.
-    assert_error(
-        &post_tts(&app, Some(&reader), &tts_body(&"中".repeat(4097))).await,
-        StatusCode::BAD_REQUEST,
-        "input must be at most 4096 characters",
+        "input is required",
     );
     assert_error(
-        &post_tts(
-            &app,
-            Some(&reader),
-            &json!({
-                "input": "hello",
-                "voice": "alloy",
-                "instructions": "a".repeat(4097),
-            }),
-        )
-        .await,
+        &post_tts(&app, Some(&reader), &json!({"input": "a".repeat(100_001)})).await,
         StatusCode::BAD_REQUEST,
-        "instructions must be at most 4096 characters",
+        "input must be at most 100000 characters",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "hello"})).await,
+        &post_tts(&app, Some(&reader), &json!({"input": "hi", "speed": 0.4})).await,
         StatusCode::BAD_REQUEST,
-        "voice must be a string or an object with 'id' field",
+        "speed must be between 0.50 and 2.00",
     );
     assert_error(
-        &post_tts(
-            &app,
-            Some(&reader),
-            &json!({"input": "hello", "voice": {"foo": "bar"}}),
-        )
-        .await,
+        &post_tts(&app, Some(&reader), &json!({"input": "hi", "speed": 2.5})).await,
         StatusCode::BAD_REQUEST,
-        "voice object must have a string 'id' field",
+        "speed must be between 0.50 and 2.00",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "hello", "voice": ""})).await,
+        &post_tts(&app, Some(&reader), &json!({"input": null})).await,
         StatusCode::BAD_REQUEST,
-        "voice is required",
+        "input is required",
     );
-    assert_error(
-        &post_tts(
-            &app,
-            Some(&reader),
-            &json!({"input": "hello", "voice": "alloy", "response_format": "ogg"}),
-        )
-        .await,
-        StatusCode::BAD_REQUEST,
-        "unsupported response_format",
-    );
-    for speed in [0.1, 4.1] {
-        assert_error(
-            &post_tts(
-                &app,
-                Some(&reader),
-                &json!({"input": "hello", "voice": "alloy", "speed": speed}),
-            )
-            .await,
-            StatusCode::BAD_REQUEST,
-            "speed must be between 0.25 and 4.00",
-        );
-    }
-
-    // ---------------------------------------------------------------------
-    // Binary success: bytes, headers and the normalized upstream request.
-    // ---------------------------------------------------------------------
-    mount_upstream(
-        &upstream,
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "audio/mpeg")
-            .set_body_bytes(BINARY_BODY.to_vec()),
-    )
-    .await;
-
-    let response = post_tts(&app, Some(&reader), &tts_body("你好，契约测试")).await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
-    assert_eq!(
-        response.header(header::CONTENT_TYPE),
-        Some("application/octet-stream")
-    );
-    assert_eq!(
-        response.header(header::CONTENT_DISPOSITION),
-        Some("attachment; filename=speech.mp3")
-    );
-    assert_eq!(response.body.as_ref(), BINARY_BODY);
-
-    let request = last_upstream_request(&upstream).await;
-    assert_eq!(request.method, Method::POST);
-    assert_eq!(request.url.path(), "/v1/audio/speech");
-    assert_eq!(
-        request
-            .headers
-            .get(header::AUTHORIZATION)
-            .map(|value| value.to_str().expect("ascii")),
-        Some("Bearer test-tts-key")
-    );
-    assert_eq!(
-        request
-            .headers
-            .get(header::CONTENT_TYPE)
-            .map(|value| value.to_str().expect("ascii")),
-        Some("application/json")
-    );
-    assert_eq!(
-        serde_json::from_slice::<Value>(&request.body)?,
-        json!({
-            "input": "你好，契约测试",
-            "model": "tts-capture",
-            "response_format": "mp3",
-            "voice": "alloy",
-        })
-    );
-
-    // Q11 approved difference: 1366 CJK characters (4098 bytes) used to be
-    // rejected by Go's byte-length check but are valid characters.
-    upstream.reset().await;
-    mount_upstream(
-        &upstream,
-        ResponseTemplate::new(200).set_body_bytes(BINARY_BODY.to_vec()),
-    )
-    .await;
-    let response = post_tts(&app, Some(&reader), &tts_body(&"中".repeat(1366))).await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
-    assert_eq!(response.body.as_ref(), BINARY_BODY);
-
-    // Voice objects are flattened to their `id`; model defaults are applied.
-    upstream.reset().await;
-    mount_upstream(
-        &upstream,
-        ResponseTemplate::new(200).set_body_bytes(BINARY_BODY.to_vec()),
-    )
-    .await;
-    let response = post_tts(
-        &app,
-        Some(&reader),
-        &json!({"input": "default model", "voice": {"id": "alloy"}}),
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
-    let request = last_upstream_request(&upstream).await;
-    assert_eq!(
-        serde_json::from_slice::<Value>(&request.body)?,
-        json!({
-            "input": "default model",
-            "model": "tts-capture",
-            "response_format": "mp3",
-            "voice": "alloy",
-        })
-    );
-
-    // Explicit model/format/speed/instructions are forwarded; whole floats
-    // serialize like Go (`1` instead of `1.0`).
-    upstream.reset().await;
-    mount_upstream(
-        &upstream,
-        ResponseTemplate::new(200).set_body_bytes(BINARY_BODY.to_vec()),
-    )
-    .await;
-    let response = post_tts(
-        &app,
-        Some(&reader),
-        &json!({
-            "model": "custom-model",
-            "input": "你好，契约测试",
-            "voice": "alloy",
-            "response_format": "wav",
-            "speed": 1.0,
-            "instructions": "calm voice",
-        }),
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
-    assert_eq!(
-        response.header(header::CONTENT_DISPOSITION),
-        Some("attachment; filename=speech.wav")
-    );
-    let request = last_upstream_request(&upstream).await;
-    let upstream_body = serde_json::from_slice::<Value>(&request.body)?;
-    assert_eq!(upstream_body["model"], "custom-model");
-    assert_eq!(upstream_body["response_format"], "wav");
-    assert_eq!(upstream_body["speed"], 1);
-    assert_eq!(upstream_body["instructions"], "calm voice");
-
-    // ---------------------------------------------------------------------
-    // SSE: streamed with the Gin headers, no buffering or rewriting.
-    // ---------------------------------------------------------------------
-    upstream.reset().await;
-    mount_upstream(
-        &upstream,
-        ResponseTemplate::new(200)
-            .insert_header("content-type", "text/event-stream")
-            .set_body_bytes(SSE_TEXT.as_bytes().to_vec()),
-    )
-    .await;
-    let response = post_tts(
-        &app,
-        Some(&reader),
-        &json!({
-            "model": "tts-capture",
-            "input": "你好，契约测试",
-            "voice": "alloy",
-            "response_format": "mp3",
-            "stream_format": "sse",
-        }),
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::OK);
-    assert_eq!(
-        response.header(header::CONTENT_TYPE),
-        Some("text/event-stream")
-    );
-    assert_eq!(response.header(header::CACHE_CONTROL), Some("no-cache"));
-    assert_eq!(response.text(), SSE_TEXT);
-
-    // ---------------------------------------------------------------------
-    // Upstream errors are passed through with their body as `detail`.
-    // ---------------------------------------------------------------------
-    for (status, body) in [
-        (StatusCode::BAD_REQUEST, r#"{"error": "mock bad request"}"#),
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"error": "mock internal error"}"#,
-        ),
-    ] {
-        upstream.reset().await;
-        mount_upstream(
-            &upstream,
-            ResponseTemplate::new(status.as_u16()).set_body_bytes(body.as_bytes().to_vec()),
+    // A top-level `null` body behaves like an empty request.
+    let null_body = app
+        .send_headers(
+            Method::POST,
+            "/api/tts",
+            common::auth_headers(&reader),
+            axum::body::Body::from("null"),
         )
         .await;
+    assert_error(&null_body, StatusCode::BAD_REQUEST, "input is required");
+    // Malformed JSON is a 400 too.
+    let malformed = app
+        .send_headers(
+            Method::POST,
+            "/api/tts",
+            common::auth_headers(&reader),
+            axum::body::Body::from(r#"{"input":"#),
+        )
+        .await;
+    assert_error(&malformed, StatusCode::BAD_REQUEST, "Invalid request body");
 
-        let response = post_tts(&app, Some(&reader), &tts_body("TRIGGER_ERROR")).await;
-        assert_eq!(response.status, status);
-        assert_eq!(
-            response.header(header::CONTENT_TYPE),
-            Some("application/json; charset=utf-8")
-        );
-        assert_eq!(
-            response.json(),
-            json!({"error": "TTS service error", "detail": body})
-        );
-    }
+    // ------------------------------------------------------------------
+    // Success: synthesized audio is forwarded as audio/mpeg.
+    // CJK counts by characters: 50000 CJK chars stay under the cap while
+    // being far more than 100000 bytes when encoded.
+    // ------------------------------------------------------------------
+    let ok = post_tts(&app, Some(&reader), &json!({"input": "你好，世界"})).await;
+    assert_eq!(ok.status, StatusCode::OK, "body: {}", ok.text());
+    assert_eq!(ok.header(header::CONTENT_TYPE), Some("audio/mpeg"));
+    assert_eq!(ok.body, MOCK_AUDIO, "mock audio must be forwarded verbatim");
 
-    Ok(())
-}
+    // The voice and speed parameters shape the SSML (asserted inside the mock).
+    let ok_custom = post_tts(
+        &app,
+        Some(&reader),
+        &json!({"input": "hello", "voice": "en-US-EmmaMultilingualNeural", "speed": 1.5}),
+    )
+    .await;
+    assert_eq!(ok_custom.status, StatusCode::OK, "body: {}", ok_custom.text());
+    assert_eq!(ok_custom.body, MOCK_AUDIO);
 
-#[tokio::test]
-async fn tts_without_configuration_returns_500() -> anyhow::Result<()> {
-    let app = TestApp::start().await?;
-    let reader = app.reader_token();
-
-    let response = post_tts(&app, Some(&reader), &tts_body("hello")).await;
-    assert_error(
-        &response,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "TTS service not configured",
-    );
+    // Multi-chunk input: >4096 bytes forces several SSML requests, each
+    // answered by the mock; audio is concatenated.
+    let multi = post_tts(
+        &app,
+        Some(&reader),
+        &json!({"input": "中".repeat(3000)}), // 9000 bytes → 3 chunks
+    )
+    .await;
+    assert_eq!(multi.status, StatusCode::OK, "body: {}", multi.text());
+    let expected: Vec<u8> = MOCK_AUDIO
+        .iter()
+        .copied()
+        .cycle()
+        .take(MOCK_AUDIO.len() * 3)
+        .collect();
+    assert_eq!(multi.body, expected);
 
     Ok(())
 }

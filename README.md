@@ -54,8 +54,8 @@
   审核/删除、回复邮件通知、订阅/退订（32 位十六进制 token）、新文章并发通知。
 - **搜索**：tantivy 内存索引，启动时重建；jieba 分词 + CJK 单字字段；
   `/api/search` 返回稳定的命中集合和 `total`；可选用 MySQL `LIKE` 兜底。
-- **TTS**：OpenAI 兼容的 `/v1/audio/speech` 代理，支持二进制与 SSE 流式响应、
-  上游错误透传、连接/总超时控制。
+- **TTS**：`POST /api/tts` 由后端直连微软 Edge TTS（Rust 原生实现 readaloud
+  WebSocket 协议，无需 API key），返回 MP3；文章页朗读按钮逐段合成、流式播放。
 - **静态文件**：`/uploads` 直接提供头像、封面等上传文件。
 - **运维能力**：musl 静态制品、staging（8081）、原子部署与回滚脚本、
   冒烟测试、回滚演练。
@@ -207,7 +207,7 @@ cargo run --bin rebuild_html
 | `jwt` | `secret`、`expire_hours` | JWT 密钥与有效期，默认 168 小时（7 天） |
 | `admin_emails` | — | 管理员邮箱列表；管理员邮箱跳过邮箱限流 |
 | `upload` | `path`、`avatar_path`、`max_size` | 上传根目录、头像目录、单文件大小上限（MB） |
-| `tts` | `base_url`、`api_key`、`default_model` | OpenAI 兼容 TTS 上游；留空时 `/v1/audio/speech` 返回 500 |
+| `tts` | `voice`、`rate`、`endpoint` | edge-tts 默认音色（默认 `zh-CN-XiaoxiaoNeural`）、默认语速（如 `+0%`）、WebSocket 端点覆盖（留空使用微软服务，仅供测试） |
 | `search` | `fallback_like` | 索引零命中时是否回退到 MySQL `LIKE`，默认 `true` |
 
 ### 环境变量
@@ -254,9 +254,8 @@ cargo run --bin rebuild_html
   索引失败只记录日志，不会让 HTTP 响应失败。
 - `SMILEYAN_BACKEND_DEV_TOKEN` 不是 YAML 字段。只有签名正确且 `dev` claim 与
   该值一致的 token 才会获得合成管理员身份。
-- TTS 未配置（`base_url` 或 `api_key` 为空）时，`/v1/audio/speech` 返回
-  `500 {"error":"TTS service not configured"}`；启动日志只记录“是否配置”，
-  不会输出 key。
+- TTS 走微软服务在线合成，无需配置密钥；`SMILEYAN_BACKEND_TTS_VOICE` /
+  `SMILEYAN_BACKEND_TTS_RATE` 可覆盖默认音色与语速。
 - `sqlx` 启用 `mysql-rsa`，以支持 MySQL 8 的 `caching_sha2_password` 明文 TCP
   登录（生产数据库不使用 TLS）。
 - `lettre` 使用 `tokio1-rustls` + `ring` + `webpki-roots`；`reqwest` 使用
@@ -346,7 +345,7 @@ advisories、licenses、bans、sources 四节。
 | 评论 | `GET /api/comments` | `POST /api/comments` | `GET /api/admin/comments`、`POST /api/admin/comments/_id/{id}/approve`、`POST /api/admin/comments/_id/{id}/reject`、`DELETE /api/admin/comments/_id/{id}` |
 | 订阅 | `POST /api/subscribe`、`GET /api/unsubscribe` | — | `GET /api/admin/subscriptions`、`DELETE /api/admin/subscriptions/_id/{id}`、`POST /api/admin/notify` |
 | 搜索 | `GET /api/search` | — | — |
-| TTS | — | `POST /v1/audio/speech` | — |
+| TTS | — | `POST /api/tts` | — |
 | API 令牌 | — | — | `GET/POST /api/admin/keys`、`PUT/DELETE /api/admin/keys/_id/{id}`（仅管理员 JWT） |
 | 静态文件 | `GET /uploads/*` | — | — |
 
@@ -395,17 +394,14 @@ curl -H "X-API-Key: sk_..." \
 
 ### TTS 行为细节
 
-- 上游 URL 为 `tts.base_url` 去掉一个末尾斜杠后拼接 `/v1/audio/speech`，请求头
-  携带 `Authorization: Bearer <api_key>`。
-- 上游 JSON body 按键名字母序输出，整数值的浮点数不带 `.0`（`1.0` → `1`）。
-- 二进制响应为 `application/octet-stream`，带
-  `Content-Disposition: attachment; filename=speech.<format>`；SSE 响应为
-  `text/event-stream`，带 `Cache-Control: no-cache`，不做缓冲。
-- 上游非 200 响应保持固定形状 `{"error":"TTS service error","detail":"<body>"}`，
-  body 最多读取 64 KiB；连接失败/超时返回 500
-  `{"error":"Failed to call TTS service"}`。
-- 共享 `reqwest::Client` 的连接超时为 10 秒；非 SSE 请求总超时 120 秒，SSE
-  流不设总超时。
+- 后端直连微软服务 `wss://speech.platform.bing.com/consumer/speech/synthesize/
+  readaloud/edge/v1`（Sec-MS-GEC v2 token + SSML），输出固定为
+  `audio-24khz-48kbitrate-mono-mp3`。
+- 请求体 `{input, voice?, speed?}`：`input` 必填、上限 100000 **字符**（CJK 按
+  字符计）；`speed` 限 0.50–2.00，映射为 SSML prosody rate；`voice` 缺省用
+  `tts.voice`。响应为 `audio/mpeg`。
+- 长文本由后端按句子边界切为 ≤4096 字节的分块顺序合成，MP3 帧对齐后直接拼接；
+  分块连接失败（限流）自动重试一次，合成总超时 180 秒。
 
 ### 搜索行为
 

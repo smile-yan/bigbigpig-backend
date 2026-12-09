@@ -56,12 +56,10 @@ upload:
   max_size: 5  # MB
 
 tts:
-  # OpenAI 兼容 TTS 上游地址（如 http://127.0.0.1:8000），留空则接口返回 500
-  base_url: ""
-  # 上游 API Key，请通过环境变量 SMILEYAN_BACKEND_TTS_API_KEY 设置
-  api_key: ""
-  # 请求未指定 model 时使用的默认模型，留空则要求调用方必须传 model
-  default_model: ""
+  # edge-tts 音色（微软在线语音合成），留空则使用 zh-CN-XiaoxiaoNeural
+  voice: ""
+  # 请求未指定 speed 时使用的语速，如 "+0%"、"-20%"、"+50%"
+  rate: ""
 
 search:
   # 索引无命中时回退到 MySQL LIKE（切换期兜底；稳定后可改为 false）

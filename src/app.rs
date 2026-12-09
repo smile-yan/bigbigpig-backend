@@ -34,7 +34,6 @@ pub fn build_router(state: SharedState) -> Router {
     let admin_group_state = state.clone();
     let admin_content_state = state.clone();
     let pages_public_state = state.clone();
-    let v1_group_state = state.clone();
 
     // Go's authenticated `/api` group.
     let auth_group = Router::new()
@@ -46,24 +45,11 @@ pub fn build_router(state: SharedState) -> Router {
             post(handlers::uploads::upload_avatar).layer(DefaultBodyLimit::disable()),
         )
         .route("/comments", post(handlers::comments::create_comment))
+        .route("/tts", post(handlers::tts::text_to_speech))
         .layer(middleware::from_fn_with_state(
             auth_group_state,
             auth_middleware,
         ));
-
-    // `/v1` is a separate authenticated group in Gin: auth but not admin.
-    // `MethodRouter::route_layer` (not `Router::layer`) matches Gin: group
-    // middleware only runs for the matched POST handler, so a method mismatch
-    // or unknown `/v1/*` path is the plain 404 without an auth challenge.
-    let speech_route = post(handlers::tts::text_to_speech)
-        .route_layer(middleware::from_fn_with_state(
-            v1_group_state,
-            auth_middleware,
-        ))
-        .fallback(not_found);
-    let v1_group = Router::new()
-        .route("/audio/speech", speech_route)
-        .fallback(not_found);
 
     // The fallback is part of the router, so Auth -> Admin still runs for
     // `/api/admin/*` routes that later phases have not implemented yet. Gin
@@ -226,7 +212,6 @@ pub fn build_router(state: SharedState) -> Router {
 
     let router = Router::new()
         .nest("/api", api)
-        .nest("/v1", v1_group)
         .nest_service("/uploads", ServeDir::new(state.cfg.upload.path.clone()))
         .fallback(not_found)
         .with_state(state);
