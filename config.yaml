@@ -56,10 +56,10 @@ upload:
   max_size: 5  # MB
 
 tts:
-  # edge-tts 音色（微软在线语音合成），留空则使用 zh-CN-XiaoxiaoNeural
-  voice: ""
-  # 请求未指定 speed 时使用的语速，如 "+0%"、"-20%"、"+50%"
-  rate: ""
+  # edge-tts 音色（微软在线语音合成），默认 zh-CN-XiaoxiaoNeural，勿留空
+  voice: "zh-CN-XiaoxiaoNeural"
+  # 请求未指定 speed 时使用的语速，如 "+0%"、"-20%"、"+50%"，勿留空
+  rate: "+0%"
   # 公开接口按客户端 IP 固定窗口限流：每 60 秒最多 30 次有效合成请求
   rate_limit_per_minute: 30
   rate_limit_window_seconds: 60

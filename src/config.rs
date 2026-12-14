@@ -391,6 +391,25 @@ mod tests {
     }
 
     #[test]
+    fn committed_config_yaml_keeps_tts_defaults() {
+        // release.yml ships the committed config.yaml to every server, so an
+        // empty `tts.voice: ""` there would override the code default in prod.
+        let cfg: AppConfig = config::Config::builder()
+            .add_source(config::File::from_str(
+                include_str!("../config.yaml"),
+                config::FileFormat::Yaml,
+            ))
+            .build()
+            .expect("committed config.yaml parses")
+            .try_deserialize()
+            .expect("committed config.yaml deserializes");
+        assert_eq!(cfg.tts.voice, "zh-CN-XiaoxiaoNeural");
+        assert_eq!(cfg.tts.rate, "+0%");
+        assert_eq!(cfg.tts.rate_limit_per_minute, 30);
+        assert_eq!(cfg.tts.rate_limit_window_seconds, 60);
+    }
+
+    #[test]
     fn yaml_override_changes_search_fallback() {
         let cfg: AppConfig = config::Config::builder()
             .add_source(config::File::from_str(

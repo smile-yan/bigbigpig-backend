@@ -132,6 +132,7 @@ fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<Prepa
                 format!("{percent}%")
             }
         }
+        None if cfg.rate.trim().is_empty() => "+0%".to_string(),
         None => cfg.rate.clone(),
     };
 
