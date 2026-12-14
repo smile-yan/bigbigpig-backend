@@ -224,6 +224,8 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/unsubscribe", get(handlers::subscriptions::unsubscribe))
         // Public article narration; protected by per-IP rate limiting in the handler.
         .route("/tts", post(handlers::tts::text_to_speech))
+        // Streaming narration over one WebSocket per article playback.
+        .route("/tts/ws", get(handlers::tts_ws::text_to_speech_ws))
         // HTML PPT deck fetch for the embedded player; decks are admin-authored
         // content and carry no draft state, so no auth is required.
         .route("/html-ppts/{id}", get(handlers::html_ppts::get_html_ppt))

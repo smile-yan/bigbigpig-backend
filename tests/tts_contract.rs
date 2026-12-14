@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 /// Deterministic payload returned by the mock readaloud server.
 const MOCK_AUDIO: &[u8] = b"ID3\x04\x00MOCK-EDGE-TTS-AUDIO\x00\x01\x02\xff";
@@ -271,6 +272,143 @@ async fn tts_contract() -> anyhow::Result<()> {
         )
         .await;
     assert_eq!(other_ip.status, StatusCode::OK, "body: {}", other_ip.text());
+
+    Ok(())
+}
+
+/// Helper: run one WebSocket start request and collect text + binary frames
+/// until `done`, `error`, or socket close.
+async fn ws_play(addr: std::net::SocketAddr, ip: &str, start: Value) -> Vec<Message> {
+    let mut request = format!("ws://{addr}/api/tts/ws")
+        .into_client_request()
+        .expect("valid ws url");
+    request
+        .headers_mut()
+        .insert("x-real-ip", ip.parse().expect("valid ip"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws handshake");
+
+    let mut received = Vec::new();
+    ws.send(Message::Text(start.to_string().into()))
+        .await
+        .expect("send start");
+
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await
+    {
+        match &message {
+            Message::Close(_) => {
+                received.push(message);
+                break;
+            }
+            Message::Text(text) => {
+                let done_or_err = text.contains("\"done\"") || text.contains("\"error\"");
+                received.push(message);
+                if done_or_err {
+                    break;
+                }
+            }
+            _ => received.push(message),
+        }
+    }
+    let _ = ws.close(None).await;
+    received
+}
+
+#[tokio::test]
+async fn tts_ws_contract() -> anyhow::Result<()> {
+    let (mock, upstream_calls) = start_mock_edge_tts().await;
+    let app = TestApp::start_with(|cfg| {
+        cfg.tts.endpoint = mock;
+        cfg.tts.rate_limit_per_minute = 3;
+        cfg.tts.rate_limit_window_seconds = 60;
+    })
+    .await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = app.router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 1. Streamed playback: started -> binary MP3 -> done.
+    let frames = ws_play(
+        addr,
+        "203.0.113.50",
+        json!({"type": "start", "input": "你好，世界"}),
+    )
+    .await;
+    assert_eq!(frames.len(), 3, "unexpected frames: {frames:?}");
+    assert!(matches!(&frames[0], Message::Text(t) if t.contains("\"started\"")));
+    assert!(matches!(&frames[1], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
+    assert!(matches!(&frames[2], Message::Text(t) if t.contains("\"done\"")));
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Replaying the same text hits Redis and does not call upstream again.
+    let cached = ws_play(
+        addr,
+        "203.0.113.50",
+        json!({"type": "start", "input": "你好，世界"}),
+    )
+    .await;
+    assert_eq!(cached.len(), 3);
+    assert!(matches!(&cached[1], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Validation errors return an in-band 400 without consuming quota.
+    let invalid = ws_play(
+        addr,
+        "203.0.113.50",
+        json!({"type": "start", "input": "   "}),
+    )
+    .await;
+    assert_eq!(invalid.len(), 1);
+    assert!(
+        matches!(&invalid[0], Message::Text(t) if t.contains("\"status\":400") && t.contains("input is required")),
+        "unexpected error frame: {:?}",
+        invalid
+    );
+    assert_eq!(
+        app.redis_cmd::<Option<u64>>(&["GET", "rate_limit:tts:ip:203.0.113.50"])
+            .await?,
+        Some(2)
+    );
+
+    // 4. A third valid playback consumes the final token; the fourth is 429.
+    let third = ws_play(
+        addr,
+        "203.0.113.50",
+        json!({"type": "start", "input": "third playback"}),
+    )
+    .await;
+    assert!(matches!(&third.last(), Some(Message::Text(t)) if t.contains("\"done\"")));
+
+    let limited = ws_play(
+        addr,
+        "203.0.113.50",
+        json!({"type": "start", "input": "over quota"}),
+    )
+    .await;
+    assert_eq!(limited.len(), 1);
+    assert!(
+        matches!(&limited[0], Message::Text(t) if t.contains("\"status\":429") && t.contains("Too many requests")),
+        "expected 429 frame, got {limited:?}"
+    );
+
+    // Another IP still has its own quota.
+    let other_ip = ws_play(
+        addr,
+        "203.0.113.51",
+        json!({"type": "start", "input": "other ip"}),
+    )
+    .await;
+    assert!(matches!(&other_ip.last(), Some(Message::Text(t)) if t.contains("\"done\"")));
 
     Ok(())
 }

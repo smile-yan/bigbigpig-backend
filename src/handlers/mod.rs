@@ -11,5 +11,6 @@ pub mod search;
 pub mod subscriptions;
 pub mod tags;
 pub mod tts;
+pub mod tts_ws;
 pub mod uploads;
 pub mod users;

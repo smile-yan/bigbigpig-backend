@@ -29,23 +29,23 @@ const MAX_INPUT_CHARS: usize = 100_000;
 const MIN_SPEED: f64 = 0.5;
 const MAX_SPEED: f64 = 2.0;
 /// Total time allowed for synthesizing one request before the handler bails.
-const SYNTHESIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(crate) const SYNTHESIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Synthesized MP3s are deterministic per `(input, voice, rate)`; caching them
 /// in Redis lets repeat plays skip the slow Edge TTS round-trip entirely.
-const CACHE_TTL_SECONDS: u64 = 7 * 24 * 3600;
+pub(crate) const CACHE_TTL_SECONDS: u64 = 7 * 24 * 3600;
 /// Guard against caching unexpectedly large payloads (a 240-char chunk is ~200 KB).
-const MAX_CACHE_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_CACHE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
-pub struct TtsRequest {
+pub(crate) struct TtsRequest {
     #[serde(default, deserialize_with = "null_as_default")]
-    input: String,
+    pub(crate) input: String,
     /// Full edge-tts voice name, e.g. `zh-CN-XiaoxiaoNeural`.
     #[serde(default, deserialize_with = "null_as_default")]
-    voice: String,
+    pub(crate) voice: String,
     /// `None` means "use the configured default rate".
     #[serde(default)]
-    speed: Option<f64>,
+    pub(crate) speed: Option<f64>,
 }
 
 /// Plain serde rejects `null` for `String` fields where Go's `encoding/json`
@@ -58,11 +58,11 @@ where
 }
 
 #[derive(Debug)]
-struct PreparedTts {
-    input: String,
-    voice: String,
+pub(crate) struct PreparedTts {
+    pub(crate) input: String,
+    pub(crate) voice: String,
     /// SSML prosody rate, e.g. `+0%` or `-20%`.
-    rate: String,
+    pub(crate) rate: String,
 }
 
 /// `POST /api/tts`
@@ -127,7 +127,10 @@ pub async fn text_to_speech(
     audio_response(audio, "miss")
 }
 
-fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<PreparedTts, AppError> {
+pub(crate) fn validate(
+    request: TtsRequest,
+    cfg: &crate::config::TtsConfig,
+) -> Result<PreparedTts, AppError> {
     if request.input.trim().is_empty() {
         return Err(AppError::BadRequest("input is required"));
     }
@@ -181,7 +184,7 @@ fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<Prepa
 }
 
 /// SHA-256 key over every input that shapes the synthesized MP3 bytes.
-fn cache_key(prepared: &PreparedTts) -> String {
+pub(crate) fn cache_key(prepared: &PreparedTts) -> String {
     let mut hasher = Sha256::new();
     hasher.update(prepared.voice.as_bytes());
     hasher.update(b"\n");

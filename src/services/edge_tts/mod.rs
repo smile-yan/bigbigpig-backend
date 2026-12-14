@@ -12,6 +12,7 @@ pub mod drm;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use rand::RngExt;
 use thiserror::Error;
@@ -48,6 +49,8 @@ pub enum EdgeTtsError {
     UnexpectedResponse(&'static str),
     #[error("TTS request timed out")]
     TimedOut,
+    #[error("TTS synthesis cancelled by downstream")]
+    Cancelled,
 }
 
 fn user_agent() -> String {
@@ -252,24 +255,28 @@ pub async fn synthesize_with(
 
     let mut audio = Vec::new();
     for chunk in &chunks {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match synthesize_chunk(endpoint, chunk, voice, rate).await {
-                Ok(bytes) => {
-                    audio.extend_from_slice(&bytes);
-                    break;
-                }
-                Err(err @ (EdgeTtsError::ClosedBeforeAudio | EdgeTtsError::Connect(_)))
-                    if attempt < MAX_ATTEMPTS =>
-                {
-                    tracing::warn!(error = %err, attempt, "retrying TTS chunk after connection failure");
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let bytes = synthesize_chunk(endpoint, chunk, voice, rate, &mut |_| true).await?;
+        audio.extend_from_slice(&bytes);
     }
     Ok(audio)
+}
+
+/// Synthesize one chunk of raw `text` and push each MP3 frame to `on_audio`
+/// as soon as the service emits it, while also collecting the full chunk
+/// bytes so the caller can cache them. `on_audio` returns `false` once the
+/// downstream client has gone away, aborting the upstream request early.
+pub async fn synthesize_chunk_streaming(
+    endpoint: Option<&str>,
+    text: &str,
+    voice: &str,
+    rate: &str,
+    on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
+) -> Result<Vec<u8>, EdgeTtsError> {
+    let cleaned = xml_escape(&remove_incompatible_characters(text));
+    if cleaned.trim().is_empty() {
+        return Err(EdgeTtsError::NoAudioReceived);
+    }
+    synthesize_chunk(endpoint, &cleaned, voice, rate, on_audio).await
 }
 
 async fn synthesize_chunk(
@@ -277,6 +284,37 @@ async fn synthesize_chunk(
     text_escaped: &str,
     voice: &str,
     rate: &str,
+    on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
+) -> Result<Vec<u8>, EdgeTtsError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut emitted = false;
+        match run_chunk(endpoint, text_escaped, voice, rate, &mut |bytes| {
+            emitted = true;
+            on_audio(bytes)
+        })
+        .await
+        {
+            Ok(audio) => return Ok(audio),
+            // Only retry when nothing was emitted yet: once audio frames have
+            // reached the client, replaying the chunk would duplicate speech.
+            Err(err @ (EdgeTtsError::ClosedBeforeAudio | EdgeTtsError::Connect(_)))
+                if !emitted && attempt < MAX_ATTEMPTS =>
+            {
+                tracing::warn!(error = %err, attempt, "retrying TTS chunk after connection failure");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn run_chunk(
+    endpoint: Option<&str>,
+    text_escaped: &str,
+    voice: &str,
+    rate: &str,
+    on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
 ) -> Result<Vec<u8>, EdgeTtsError> {
     let mut request = wss_url(endpoint)
         .into_client_request()
@@ -372,7 +410,15 @@ async fn synthesize_chunk(
                     .map(|(_, value)| value.as_str());
                 let payload = &data[2 + header_length..];
                 match content_type {
-                    Some("audio/mpeg") => audio.extend_from_slice(payload),
+                    Some("audio/mpeg") => {
+                        if !payload.is_empty() {
+                            let frame = Bytes::copy_from_slice(payload);
+                            if !on_audio(frame.clone()) {
+                                return Err(EdgeTtsError::Cancelled);
+                            }
+                            audio.extend_from_slice(&frame);
+                        }
+                    }
                     // Empty no-Content-Type terminator frame is expected.
                     None if payload.is_empty() => {}
                     None => {
