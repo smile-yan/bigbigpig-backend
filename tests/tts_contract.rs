@@ -11,6 +11,9 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::http::{Method, StatusCode, header};
 use common::{TestApp, TestResponse};
 use futures::{SinkExt, StreamExt};
@@ -36,12 +39,15 @@ async fn post_tts(app: &TestApp, token: Option<&str>, body: &Value) -> TestRespo
 }
 
 /// Spawn a minimal mock of the edge-tts readaloud WebSocket endpoint.
-/// Returns the `ws://` base URL to plug into `tts.endpoint`.
-async fn start_mock_edge_tts() -> String {
+/// Returns the `ws://` base URL and a counter of upstream connections.
+async fn start_mock_edge_tts() -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut ws = accept_async(stream).await.expect("ws handshake");
                 // The client sends speech.config then the SSML request.
@@ -77,12 +83,12 @@ async fn start_mock_edge_tts() -> String {
             });
         }
     });
-    format!("ws://{addr}/edge/v1")
+    (format!("ws://{addr}/edge/v1"), calls)
 }
 
 #[tokio::test]
 async fn tts_contract() -> anyhow::Result<()> {
-    let mock = start_mock_edge_tts().await;
+    let (mock, upstream_calls) = start_mock_edge_tts().await;
     let app = TestApp::start_with(|cfg| {
         cfg.tts.endpoint = mock;
         cfg.tts.rate_limit_per_minute = 6;
@@ -220,22 +226,33 @@ async fn tts_contract() -> anyhow::Result<()> {
         .take(MOCK_AUDIO.len() * 3)
         .collect();
     assert_eq!(multi.body, expected);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 6);
+
+    // Repeating the same request is served from Redis without calling upstream.
+    let cached = post_tts(&app, None, &json!({"input": "你好，世界"})).await;
+    assert_eq!(cached.status, StatusCode::OK, "body: {}", cached.text());
+    assert_eq!(
+        cached.header(axum::http::HeaderName::from_static("x-tts-cache")),
+        Some("hit")
+    );
+    assert_eq!(cached.body, MOCK_AUDIO);
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 6);
 
     // ------------------------------------------------------------------
-    // Rate limiting: 1 anonymous + 3 success calls above from the default IP,
-    // plus 2 more = 5; the 6th is allowed and the 7th is throttled with 429.
+    // Rate limiting: 1 anonymous + 4 success calls above from the default IP,
+    // plus 2 more = 6; the 7th is throttled with 429.
     // ------------------------------------------------------------------
     assert_eq!(
         app.redis_cmd::<Option<u64>>(&["GET", "rate_limit:tts:ip:"])
             .await?,
-        Some(3)
+        Some(4)
     );
     assert_eq!(
         app.redis_cmd::<Option<u64>>(&["GET", "rate_limit:tts:ip:203.0.113.10"])
             .await?,
         Some(1)
     );
-    for _ in 0..3 {
+    for _ in 0..2 {
         let resp = post_tts(&app, None, &json!({"input": "quota"})).await;
         assert_eq!(resp.status, StatusCode::OK, "body: {}", resp.text());
     }

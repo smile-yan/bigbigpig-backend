@@ -401,7 +401,9 @@ curl -H "X-API-Key: sk_..." \
   字符计），且至少包含一个字母/数字/汉字（纯标点返回 400）；`speed` 限
   0.50–2.00，映射为 SSML prosody rate；`voice` 缺省用 `tts.voice`。响应为
   `audio/mpeg`。接口公开访问，按客户端 IP 固定窗口限流（默认 60 秒内 30 次
-  有效请求，超限返回 429，Redis 键 `rate_limit:tts:ip:<ip>`）。
+  有效请求，超限返回 429，Redis 键 `rate_limit:tts:ip:<ip>`）。合成结果按
+  `(input, voice, rate)` 的 SHA-256 缓存在 Redis（键 `tts:cache:<hash>`，
+  TTL 7 天），命中时直接返回并带响应头 `x-tts-cache: hit`。
 - 长文本由后端按句子边界切为 ≤4096 字节的分块顺序合成，MP3 帧对齐后直接拼接；
   分块连接失败（限流）自动重试一次，合成总超时 180 秒。
 

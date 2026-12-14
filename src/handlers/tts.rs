@@ -14,6 +14,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 use serde_json::json;
@@ -29,6 +30,11 @@ const MIN_SPEED: f64 = 0.5;
 const MAX_SPEED: f64 = 2.0;
 /// Total time allowed for synthesizing one request before the handler bails.
 const SYNTHESIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Synthesized MP3s are deterministic per `(input, voice, rate)`; caching them
+/// in Redis lets repeat plays skip the slow Edge TTS round-trip entirely.
+const CACHE_TTL_SECONDS: u64 = 7 * 24 * 3600;
+/// Guard against caching unexpectedly large payloads (a 240-char chunk is ~200 KB).
+const MAX_CACHE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct TtsRequest {
@@ -87,7 +93,38 @@ pub async fn text_to_speech(
     }
 
     let endpoint = (!state.cfg.tts.endpoint.is_empty()).then_some(state.cfg.tts.endpoint.as_str());
-    synthesize(&prepared, endpoint).await
+    let key = cache_key(&prepared);
+    let mut redis = state.redis.clone();
+    match redis::cmd("GET")
+        .arg(&key)
+        .query_async::<Option<Vec<u8>>>(&mut redis)
+        .await
+    {
+        Ok(Some(audio)) if !audio.is_empty() => {
+            tracing::info!(
+                input_chars = prepared.input.chars().count(),
+                audio_bytes = audio.len(),
+                "TTS cache hit"
+            );
+            return audio_response(audio, "hit");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "failed to read TTS cache"),
+    }
+
+    let audio = synthesize(&prepared, endpoint).await?;
+    if audio.len() <= MAX_CACHE_BYTES
+        && let Err(err) = redis::cmd("SET")
+            .arg(&key)
+            .arg(&audio)
+            .arg("EX")
+            .arg(CACHE_TTL_SECONDS)
+            .query_async::<()>(&mut redis)
+            .await
+    {
+        tracing::warn!(error = %err, "failed to write TTS cache");
+    }
+    audio_response(audio, "miss")
 }
 
 fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<PreparedTts, AppError> {
@@ -143,7 +180,27 @@ fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<Prepa
     })
 }
 
-async fn synthesize(prepared: &PreparedTts, endpoint: Option<&str>) -> Result<Response, AppError> {
+/// SHA-256 key over every input that shapes the synthesized MP3 bytes.
+fn cache_key(prepared: &PreparedTts) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prepared.voice.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(prepared.rate.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(prepared.input.as_bytes());
+    format!("tts:cache:{}", hex::encode(hasher.finalize()))
+}
+
+fn audio_response(audio: Vec<u8>, cache: &'static str) -> Result<Response, AppError> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mpeg")
+        .header("x-tts-cache", cache)
+        .body(axum::body::Body::from(audio))
+        .map_err(|err| AppError::Internal(err.into()))
+}
+
+async fn synthesize(prepared: &PreparedTts, endpoint: Option<&str>) -> Result<Vec<u8>, AppError> {
     let audio = tokio::time::timeout(
         SYNTHESIS_TIMEOUT,
         crate::services::edge_tts::synthesize_with(
@@ -167,12 +224,7 @@ async fn synthesize(prepared: &PreparedTts, endpoint: Option<&str>) -> Result<Re
         voice = %prepared.voice,
         "TTS synthesized"
     );
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "audio/mpeg")
-        .body(axum::body::Body::from(audio))
-        .map_err(|err| AppError::Internal(err.into()))
+    Ok(audio)
 }
 
 #[cfg(test)]
@@ -235,6 +287,26 @@ mod tests {
         let prepared = validate(request(json!({"input": "hello"})), &cfg).expect("valid");
         assert_eq!(prepared.voice, "zh-CN-XiaoxiaoNeural");
         assert_eq!(prepared.rate, "+0%");
+    }
+
+    #[test]
+    fn cache_key_covers_voice_rate_and_input() {
+        let base = validate(request(json!({"input": "你好"})), &config()).expect("valid");
+        let same = validate(request(json!({"input": "你好"})), &config()).expect("valid");
+        let other_input = validate(request(json!({"input": "你好！"})), &config()).expect("valid");
+        let other_rate =
+            validate(request(json!({"input": "你好", "speed": 1.5})), &config()).expect("valid");
+        let other_voice = validate(
+            request(json!({"input": "你好", "voice": "en-US-EmmaMultilingualNeural"})),
+            &config(),
+        )
+        .expect("valid");
+
+        assert!(cache_key(&base).starts_with("tts:cache:"));
+        assert_eq!(cache_key(&base), cache_key(&same));
+        assert_ne!(cache_key(&base), cache_key(&other_input));
+        assert_ne!(cache_key(&base), cache_key(&other_rate));
+        assert_ne!(cache_key(&base), cache_key(&other_voice));
     }
 
     #[test]
