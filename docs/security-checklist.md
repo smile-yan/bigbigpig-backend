@@ -104,5 +104,5 @@ cargo test --all-targets          # 含 JWT/上传/TTS/限流/契约测试
 - `tests/auth_contract.rs`：缺 header、错误格式、过期 token、HS512、dev token、
   读者 token 访问 admin（403）。
 - `tests/contract_full.rs`：全部 172 个 HTTP 夹具（含 401/403/429/400 文案）。
-- `tests/tts_contract.rs`：认证、全部校验分支、上游错误透传、未配置 500。
+- `tests/tts_contract.rs`：公开访问、按 IP 限流 429、全部校验分支（含纯符号 400）、上游错误透传、未配置 500。
 - `tests/common/mod.rs`：`RecordingMailer` 断言邮件内容，不依赖真实 SMTP。

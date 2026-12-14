@@ -650,7 +650,8 @@ TTS：前端使用浏览器 `speechSynthesis`，没有调用 `/v1/audio/speech`�
 1. 后端新增 `services/edge_tts`（Rust 原生实现微软 readaloud WebSocket 协议，
    含 Sec-MS-GEC v2 token，与 `rany2/edge-tts` 参考实现逐位一致），删除
    OpenAI 代理转发逻辑与 `tts.base_url/api_key/default_model` 配置。
-2. 新端点 `POST /api/tts`（Auth 组，JWT；API 令牌被拒），请求
+2. 新端点 `POST /api/tts`（公开接口，按客户端 IP 固定窗口限流，默认 60 秒 30 次，
+   Redis 键 `rate_limit:tts:ip:<ip>`；纯标点/无字母数字汉字输入返回 400），请求
    `{input, voice?, speed?}`，input 上限放宽到 100000 字符，返回 `audio/mpeg`；
    长文本服务端按 ≤4096 字节分块顺序合成并拼接。
 3. 前端 `Post.vue` 改为按 ≤1800 字分块请求、流式队列播放。

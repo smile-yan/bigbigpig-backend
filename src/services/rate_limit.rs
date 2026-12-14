@@ -13,6 +13,33 @@ pub const EMAIL_TTL_SECONDS: u64 = 600;
 pub const IP_TTL_SECONDS: u64 = 3600;
 pub const IP_LIMIT: i64 = 100;
 
+/// Fixed-window limiter for the public `POST /api/tts` endpoint. Uses its own
+/// key prefix so TTS playback never consumes the send-code IP quota.
+pub fn tts_ip_key(ip: &str) -> String {
+    format!("rate_limit:tts:ip:{ip}")
+}
+
+/// Increment the caller's TTS counter and report whether it is within `limit`.
+/// The window TTL is set only on the first hit (unlike the Q12 email quirk).
+pub async fn check_tts(
+    redis: &ConnectionManager,
+    ip: &str,
+    limit: i64,
+    window_seconds: u64,
+) -> redis::RedisResult<bool> {
+    let mut conn = redis.clone();
+    let key = tts_ip_key(ip);
+    let count: i64 = redis::cmd("INCR").arg(&key).query_async(&mut conn).await?;
+    if count == 1 {
+        let _: bool = redis::cmd("EXPIRE")
+            .arg(&key)
+            .arg(window_seconds)
+            .query_async(&mut conn)
+            .await?;
+    }
+    Ok(count <= limit)
+}
+
 pub fn email_key(email: &str) -> String {
     format!("rate_limit:email:{email}")
 }

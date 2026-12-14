@@ -207,7 +207,7 @@ cargo run --bin rebuild_html
 | `jwt` | `secret`、`expire_hours` | JWT 密钥与有效期，默认 168 小时（7 天） |
 | `admin_emails` | — | 管理员邮箱列表；管理员邮箱跳过邮箱限流 |
 | `upload` | `path`、`avatar_path`、`max_size` | 上传根目录、头像目录、单文件大小上限（MB） |
-| `tts` | `voice`、`rate`、`endpoint` | edge-tts 默认音色（默认 `zh-CN-XiaoxiaoNeural`）、默认语速（如 `+0%`）、WebSocket 端点覆盖（留空使用微软服务，仅供测试） |
+| `tts` | `voice`、`rate`、`endpoint`、`rate_limit_per_minute`、`rate_limit_window_seconds` | edge-tts 默认音色（默认 `zh-CN-XiaoxiaoNeural`）、默认语速（如 `+0%`）、WebSocket 端点覆盖（留空使用微软服务，仅供测试）、公开接口按 IP 限流（默认每 60 秒 30 次） |
 | `search` | `fallback_like` | 索引零命中时是否回退到 MySQL `LIKE`，默认 `true` |
 
 ### 环境变量
@@ -345,7 +345,7 @@ advisories、licenses、bans、sources 四节。
 | 评论 | `GET /api/comments` | `POST /api/comments` | `GET /api/admin/comments`、`POST /api/admin/comments/_id/{id}/approve`、`POST /api/admin/comments/_id/{id}/reject`、`DELETE /api/admin/comments/_id/{id}` |
 | 订阅 | `POST /api/subscribe`、`GET /api/unsubscribe` | — | `GET /api/admin/subscriptions`、`DELETE /api/admin/subscriptions/_id/{id}`、`POST /api/admin/notify` |
 | 搜索 | `GET /api/search` | — | — |
-| TTS | — | `POST /api/tts` | — |
+| TTS | `POST /api/tts`（按 IP 限流） | — | — |
 | API 令牌 | — | — | `GET/POST /api/admin/keys`、`PUT/DELETE /api/admin/keys/_id/{id}`（仅管理员 JWT） |
 | 静态文件 | `GET /uploads/*` | — | — |
 
@@ -398,8 +398,10 @@ curl -H "X-API-Key: sk_..." \
   readaloud/edge/v1`（Sec-MS-GEC v2 token + SSML），输出固定为
   `audio-24khz-48kbitrate-mono-mp3`。
 - 请求体 `{input, voice?, speed?}`：`input` 必填、上限 100000 **字符**（CJK 按
-  字符计）；`speed` 限 0.50–2.00，映射为 SSML prosody rate；`voice` 缺省用
-  `tts.voice`。响应为 `audio/mpeg`。
+  字符计），且至少包含一个字母/数字/汉字（纯标点返回 400）；`speed` 限
+  0.50–2.00，映射为 SSML prosody rate；`voice` 缺省用 `tts.voice`。响应为
+  `audio/mpeg`。接口公开访问，按客户端 IP 固定窗口限流（默认 60 秒内 30 次
+  有效请求，超限返回 429，Redis 键 `rate_limit:tts:ip:<ip>`）。
 - 长文本由后端按句子边界切为 ≤4096 字节的分块顺序合成，MP3 帧对齐后直接拼接；
   分块连接失败（限流）自动重试一次，合成总超时 180 秒。
 

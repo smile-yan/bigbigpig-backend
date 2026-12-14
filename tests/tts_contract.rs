@@ -1,11 +1,10 @@
 //! Contract tests for `POST /api/tts` — local edge-tts synthesis.
 //!
-//! Covers routing/authentication (the endpoint lives in the authenticated
-//! `/api` group) and every validation branch of `handlers/tts.rs`. The
-//! success path runs against a local mock WebSocket server (via the
-//! `tts.endpoint` config override) that mimics the readaloud protocol:
-//! it answers `speech.config` + SSML with deterministic audio binary frames
-//! and a `turn.end` text message.
+//! Covers public access + per-IP rate limiting and every validation branch of
+//! `handlers/tts.rs`. The success path runs against a local mock WebSocket
+//! server (via the `tts.endpoint` config override) that mimics the readaloud
+//! protocol: it answers `speech.config` + SSML with deterministic audio binary
+//! frames and a `turn.end` text message.
 //!
 //! One test owns the disposable MySQL/Redis containers so they are dropped
 //! when it ends.
@@ -86,31 +85,32 @@ async fn tts_contract() -> anyhow::Result<()> {
     let mock = start_mock_edge_tts().await;
     let app = TestApp::start_with(|cfg| {
         cfg.tts.endpoint = mock;
+        cfg.tts.rate_limit_per_minute = 6;
+        cfg.tts.rate_limit_window_seconds = 60;
     })
     .await?;
 
-    let reader = app.reader_token();
-
     // ------------------------------------------------------------------
-    // Routing and authentication: `/api/tts` uses Auth like the rest of /api.
+    // Public access: no token (and even an API token) must not 401.
     // ------------------------------------------------------------------
-    assert_error(
-        &post_tts(&app, None, &json!({"input": "hello"})).await,
-        StatusCode::UNAUTHORIZED,
-        "Authorization header is required",
-    );
-    assert_error(
-        &post_tts(&app, Some("bad-token"), &json!({"input": "hello"})).await,
-        StatusCode::UNAUTHORIZED,
-        "Invalid or expired token",
-    );
+    let anon = app
+        .send_json_with_ip(
+            Method::POST,
+            "/api/tts",
+            "203.0.113.10",
+            &json!({"input": "anonymous hello"}),
+        )
+        .await;
+    assert_eq!(anon.status, StatusCode::OK, "body: {}", anon.text());
+    assert_eq!(anon.header(header::CONTENT_TYPE), Some("audio/mpeg"));
+    assert_eq!(anon.body, MOCK_AUDIO);
 
     // The old OpenAI-compatible endpoint is gone entirely.
     let legacy = app
         .send_json(
             Method::POST,
             "/v1/audio/speech",
-            Some(&reader),
+            None,
             &json!({"input": "hello", "voice": "alloy"}),
         )
         .await;
@@ -123,34 +123,40 @@ async fn tts_contract() -> anyhow::Result<()> {
 
     // ------------------------------------------------------------------
     // Validation (first failure wins, mirroring the handler order).
+    // Invalid requests do not consume the caller's rate-limit quota.
     // ------------------------------------------------------------------
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({})).await,
+        &post_tts(&app, None, &json!({})).await,
         StatusCode::BAD_REQUEST,
         "input is required",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "   "})).await,
+        &post_tts(&app, None, &json!({"input": "   "})).await,
         StatusCode::BAD_REQUEST,
         "input is required",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "a".repeat(100_001)})).await,
+        &post_tts(&app, None, &json!({"input": "| --- | --- | --- |"})).await,
+        StatusCode::BAD_REQUEST,
+        "input must contain speakable characters",
+    );
+    assert_error(
+        &post_tts(&app, None, &json!({"input": "a".repeat(100_001)})).await,
         StatusCode::BAD_REQUEST,
         "input must be at most 100000 characters",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "hi", "speed": 0.4})).await,
+        &post_tts(&app, None, &json!({"input": "hi", "speed": 0.4})).await,
         StatusCode::BAD_REQUEST,
         "speed must be between 0.50 and 2.00",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": "hi", "speed": 2.5})).await,
+        &post_tts(&app, None, &json!({"input": "hi", "speed": 2.5})).await,
         StatusCode::BAD_REQUEST,
         "speed must be between 0.50 and 2.00",
     );
     assert_error(
-        &post_tts(&app, Some(&reader), &json!({"input": null})).await,
+        &post_tts(&app, None, &json!({"input": null})).await,
         StatusCode::BAD_REQUEST,
         "input is required",
     );
@@ -159,7 +165,7 @@ async fn tts_contract() -> anyhow::Result<()> {
         .send_headers(
             Method::POST,
             "/api/tts",
-            common::auth_headers(&reader),
+            axum::http::HeaderMap::new(),
             axum::body::Body::from("null"),
         )
         .await;
@@ -169,7 +175,7 @@ async fn tts_contract() -> anyhow::Result<()> {
         .send_headers(
             Method::POST,
             "/api/tts",
-            common::auth_headers(&reader),
+            axum::http::HeaderMap::new(),
             axum::body::Body::from(r#"{"input":"#),
         )
         .await;
@@ -177,10 +183,10 @@ async fn tts_contract() -> anyhow::Result<()> {
 
     // ------------------------------------------------------------------
     // Success: synthesized audio is forwarded as audio/mpeg.
-    // CJK counts by characters: 50000 CJK chars stay under the cap while
-    // being far more than 100000 bytes when encoded.
+    // CJK counts by characters: 3000 CJK chars stay under the cap while
+    // being far more than 4096 bytes when encoded, forcing 3 upstream chunks.
     // ------------------------------------------------------------------
-    let ok = post_tts(&app, Some(&reader), &json!({"input": "你好，世界"})).await;
+    let ok = post_tts(&app, None, &json!({"input": "你好，世界"})).await;
     assert_eq!(ok.status, StatusCode::OK, "body: {}", ok.text());
     assert_eq!(ok.header(header::CONTENT_TYPE), Some("audio/mpeg"));
     assert_eq!(ok.body, MOCK_AUDIO, "mock audio must be forwarded verbatim");
@@ -188,7 +194,7 @@ async fn tts_contract() -> anyhow::Result<()> {
     // The voice and speed parameters shape the SSML (asserted inside the mock).
     let ok_custom = post_tts(
         &app,
-        Some(&reader),
+        None,
         &json!({"input": "hello", "voice": "en-US-EmmaMultilingualNeural", "speed": 1.5}),
     )
     .await;
@@ -200,11 +206,9 @@ async fn tts_contract() -> anyhow::Result<()> {
     );
     assert_eq!(ok_custom.body, MOCK_AUDIO);
 
-    // Multi-chunk input: >4096 bytes forces several SSML requests, each
-    // answered by the mock; audio is concatenated.
     let multi = post_tts(
         &app,
-        Some(&reader),
+        None,
         &json!({"input": "中".repeat(3000)}), // 9000 bytes → 3 chunks
     )
     .await;
@@ -216,6 +220,40 @@ async fn tts_contract() -> anyhow::Result<()> {
         .take(MOCK_AUDIO.len() * 3)
         .collect();
     assert_eq!(multi.body, expected);
+
+    // ------------------------------------------------------------------
+    // Rate limiting: 1 anonymous + 3 success calls above from the default IP,
+    // plus 2 more = 5; the 6th is allowed and the 7th is throttled with 429.
+    // ------------------------------------------------------------------
+    assert_eq!(
+        app.redis_cmd::<Option<u64>>(&["GET", "rate_limit:tts:ip:"])
+            .await?,
+        Some(3)
+    );
+    assert_eq!(
+        app.redis_cmd::<Option<u64>>(&["GET", "rate_limit:tts:ip:203.0.113.10"])
+            .await?,
+        Some(1)
+    );
+    for _ in 0..3 {
+        let resp = post_tts(&app, None, &json!({"input": "quota"})).await;
+        assert_eq!(resp.status, StatusCode::OK, "body: {}", resp.text());
+    }
+    assert_error(
+        &post_tts(&app, None, &json!({"input": "over quota"})).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many requests, please try again later",
+    );
+    // Another client IP has its own independent bucket.
+    let other_ip = app
+        .send_json_with_ip(
+            Method::POST,
+            "/api/tts",
+            "203.0.113.11",
+            &json!({"input": "other ip"}),
+        )
+        .await;
+    assert_eq!(other_ip.status, StatusCode::OK, "body: {}", other_ip.text());
 
     Ok(())
 }

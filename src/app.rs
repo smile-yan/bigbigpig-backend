@@ -45,7 +45,6 @@ pub fn build_router(state: SharedState) -> Router {
             post(handlers::uploads::upload_avatar).layer(DefaultBodyLimit::disable()),
         )
         .route("/comments", post(handlers::comments::create_comment))
-        .route("/tts", post(handlers::tts::text_to_speech))
         .layer(middleware::from_fn_with_state(
             auth_group_state,
             auth_middleware,
@@ -223,6 +222,8 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/comments", get(handlers::comments::get_comments))
         .route("/subscribe", post(handlers::subscriptions::subscribe))
         .route("/unsubscribe", get(handlers::subscriptions::unsubscribe))
+        // Public article narration; protected by per-IP rate limiting in the handler.
+        .route("/tts", post(handlers::tts::text_to_speech))
         // HTML PPT deck fetch for the embedded player; decks are admin-authored
         // content and carry no draft state, so no auth is required.
         .route("/html-ppts/{id}", get(handlers::html_ppts::get_html_ppt))

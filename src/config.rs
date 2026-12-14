@@ -250,6 +250,10 @@ pub struct TtsConfig {
     /// Override the WebSocket endpoint ("wss://…/edge/v1"). Empty means the
     /// Microsoft consumer endpoint; set for contract tests with a mock server.
     pub endpoint: String,
+    /// Max valid synthesis requests per client IP within the window.
+    pub rate_limit_per_minute: i64,
+    /// Length of the per-IP rate-limit window in seconds.
+    pub rate_limit_window_seconds: u64,
 }
 
 impl Default for TtsConfig {
@@ -258,6 +262,8 @@ impl Default for TtsConfig {
             voice: "zh-CN-XiaoxiaoNeural".to_string(),
             rate: "+0%".to_string(),
             endpoint: String::new(),
+            rate_limit_per_minute: 30,
+            rate_limit_window_seconds: 60,
         }
     }
 }

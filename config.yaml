@@ -60,6 +60,9 @@ tts:
   voice: ""
   # 请求未指定 speed 时使用的语速，如 "+0%"、"-20%"、"+50%"
   rate: ""
+  # 公开接口按客户端 IP 固定窗口限流：每 60 秒最多 30 次有效合成请求
+  rate_limit_per_minute: 30
+  rate_limit_window_seconds: 60
 
 search:
   # 索引无命中时回退到 MySQL LIKE（切换期兜底；稳定后可改为 false）

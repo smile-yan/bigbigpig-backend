@@ -5,7 +5,8 @@
 //! request shape is our own (`{input, voice?, speed?}`); it replaces the
 //! previous OpenAI-compatible `/v1/audio/speech` proxy, which was never
 //! reachable from the frontend (the `/v1` prefix is not proxied) and had no
-//! callers.
+//! callers. The route is public so anonymous readers can listen to posts;
+//! valid requests are throttled per client IP via Redis.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -18,6 +19,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::error::AppError;
+use crate::middleware::client_ip::ClientIp;
+use crate::services::rate_limit;
 use crate::state::SharedState;
 
 /// Matches the old proxy's `input` cap scale but sized for whole blog posts.
@@ -59,6 +62,7 @@ struct PreparedTts {
 /// `POST /api/tts`
 pub async fn text_to_speech(
     State(state): State<SharedState>,
+    ClientIp(ip): ClientIp,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, AppError> {
     let body = body.map_err(|_| AppError::BadRequest("Invalid request body"))?;
@@ -67,6 +71,21 @@ pub async fn text_to_speech(
     let request = request.unwrap_or_default();
 
     let prepared = validate(request, &state.cfg.tts)?;
+
+    let allowed = rate_limit::check_tts(
+        &state.redis,
+        &ip,
+        state.cfg.tts.rate_limit_per_minute,
+        state.cfg.tts.rate_limit_window_seconds,
+    )
+    .await
+    .map_err(|err| AppError::internal_msg("Failed to check rate limit", err))?;
+    if !allowed {
+        return Err(AppError::TooManyRequests(
+            "Too many requests, please try again later",
+        ));
+    }
+
     let endpoint = (!state.cfg.tts.endpoint.is_empty()).then_some(state.cfg.tts.endpoint.as_str());
     synthesize(&prepared, endpoint).await
 }
@@ -74,6 +93,14 @@ pub async fn text_to_speech(
 fn validate(request: TtsRequest, cfg: &crate::config::TtsConfig) -> Result<PreparedTts, AppError> {
     if request.input.trim().is_empty() {
         return Err(AppError::BadRequest("input is required"));
+    }
+    // Edge TTS returns `turn.end` with zero audio frames for punctuation-only
+    // input (e.g. a Markdown table separator `| --- | --- |`); reject it up
+    // front instead of failing the whole request with a 500.
+    if !request.input.chars().any(char::is_alphanumeric) {
+        return Err(AppError::BadRequest(
+            "input must contain speakable characters",
+        ));
     }
     if request.input.chars().count() > MAX_INPUT_CHARS {
         return Err(AppError::BadRequest(
@@ -157,6 +184,8 @@ mod tests {
             voice: "zh-CN-XiaoxiaoNeural".to_string(),
             rate: "+0%".to_string(),
             endpoint: String::new(),
+            rate_limit_per_minute: 30,
+            rate_limit_window_seconds: 60,
         }
     }
 
@@ -178,6 +207,16 @@ mod tests {
             error_message(request(json!({"input": "   "})), &cfg),
             "input is required"
         );
+        assert_eq!(
+            error_message(request(json!({"input": "| --- | --- |"})), &cfg),
+            "input must contain speakable characters"
+        );
+        assert_eq!(
+            error_message(request(json!({"input": "！！！"})), &cfg),
+            "input must contain speakable characters"
+        );
+        // CJK ideographs are Unicode letters and count as speakable.
+        assert!(validate(request(json!({"input": "你好"})), &cfg).is_ok());
         assert_eq!(
             error_message(request(json!({"input": "a".repeat(100_001)})), &cfg),
             "input must be at most 100000 characters"
@@ -213,8 +252,7 @@ mod tests {
     fn empty_voice_config_is_a_400() {
         let cfg = TtsConfig {
             voice: String::new(),
-            rate: "+0%".to_string(),
-            endpoint: String::new(),
+            ..config()
         };
         let err = validate(request(json!({"input": "hello"})), &cfg)
             .expect_err("no configured voice must fail");
