@@ -14,6 +14,8 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
@@ -23,7 +25,7 @@ use crate::handlers::tts::{
     validate,
 };
 use crate::middleware::client_ip::ClientIp;
-use crate::services::edge_tts;
+use crate::services::edge_tts::{self, EdgeTtsError};
 use crate::services::rate_limit;
 use crate::state::SharedState;
 
@@ -42,12 +44,17 @@ enum ClientMessage {
         #[serde(flatten)]
         request: TtsRequest,
     },
+    /// Jump to the 0-based chunk index and resume streaming from there.
+    Seek {
+        index: usize,
+    },
     Stop,
     Ping,
 }
 
 enum Outbound {
     Audio(Bytes),
+    Control(serde_json::Value),
     Done,
     Failed(AppError),
 }
@@ -85,7 +92,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                     }
                 }
                 Ok(ClientMessage::Stop) => return,
-                Err(_) => {
+                Ok(ClientMessage::Seek { .. }) | Err(_) => {
                     let _ = send_error(&mut ws_tx, &AppError::BadRequest("Invalid message")).await;
                     return;
                 }
@@ -135,18 +142,43 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
         return;
     }
 
-    if send_json(&mut ws_tx, &json!({"type": "started"}))
-        .await
-        .is_err()
+    let chunks = split_ws_chunks(&prepared.input);
+    let chunk_chars: Vec<usize> = chunks.iter().map(|c| c.chars().count()).collect();
+    let total_chars = chunk_chars.iter().sum::<usize>();
+    let total_chunks = chunks.len();
+
+    if send_json(
+        &mut ws_tx,
+        &json!({
+            "type": "started",
+            "total_chunks": total_chunks,
+            "total_chars": total_chars,
+            "chunk_chars": chunk_chars,
+        }),
+    )
+    .await
+    .is_err()
     {
         return;
     }
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    // Stores `chunk_index + 1` so 0 means "no pending seek"; the latest seek
+    // always supersedes earlier ones, including one in-flight upstream chunk.
+    let seek_target = Arc::new(AtomicUsize::new(0));
     let synth_state = state.clone();
+    let synth_seek = seek_target.clone();
     let synth_task = tokio::spawn(async move {
-        let outcome = stream_article(&synth_state, prepared, &event_tx, &mut stop_rx).await;
+        let outcome = stream_article(
+            &synth_state,
+            prepared,
+            chunks,
+            &event_tx,
+            &mut stop_rx,
+            synth_seek,
+        )
+        .await;
         let event = match outcome {
             Ok(()) => Outbound::Done,
             Err(err) => Outbound::Failed(err),
@@ -160,6 +192,11 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                 match event {
                     Some(Outbound::Audio(bytes)) => {
                         if ws_tx.send(Message::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Outbound::Control(value)) => {
+                        if send_json(&mut ws_tx, &value).await.is_err() {
                             break;
                         }
                     }
@@ -187,6 +224,12 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                                     break;
                                 }
                             }
+                            Ok(ClientMessage::Seek { index }) => {
+                                if total_chunks > 0 {
+                                    let target = index.min(total_chunks - 1).saturating_add(1);
+                                    seek_target.store(target, Ordering::SeqCst);
+                                }
+                            }
                             Ok(ClientMessage::Start { .. }) => {}
                         }
                     }
@@ -212,73 +255,131 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
 async fn stream_article(
     state: &SharedState,
     prepared: PreparedTts,
+    chunks: Vec<String>,
     event_tx: &mpsc::UnboundedSender<Outbound>,
     stop_rx: &mut watch::Receiver<bool>,
+    seek_target: Arc<AtomicUsize>,
 ) -> Result<(), AppError> {
     let endpoint = (!state.cfg.tts.endpoint.is_empty()).then_some(state.cfg.tts.endpoint.as_str());
-    for chunk in split_ws_chunks(&prepared.input) {
+    let total_chunks = chunks.len();
+    let mut next_index = 0;
+
+    while next_index < total_chunks {
         if *stop_rx.borrow() || event_tx.is_closed() {
             return Ok(());
         }
+
+        let pending_seek = seek_target.swap(0, Ordering::SeqCst);
+        if pending_seek > 0 {
+            next_index = (pending_seek - 1).min(total_chunks - 1);
+            if event_tx
+                .send(Outbound::Control(json!({
+                    "type": "seeked",
+                    "index": next_index,
+                })))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+
+        let index = next_index;
+        next_index += 1;
         let chunk = PreparedTts {
-            input: chunk,
+            input: chunks[index].clone(),
             voice: prepared.voice.clone(),
             rate: prepared.rate.clone(),
         };
+
+        if event_tx
+            .send(Outbound::Control(json!({
+                "type": "chunk_start",
+                "index": index,
+                "chars": chunk.input.chars().count(),
+            })))
+            .is_err()
+        {
+            return Ok(());
+        }
+
         let key = cache_key(&chunk);
         let mut redis = state.redis.clone();
+        let mut cached_audio = None;
         match redis::cmd("GET")
             .arg(&key)
             .query_async::<Option<Vec<u8>>>(&mut redis)
             .await
         {
             Ok(Some(audio)) if !audio.is_empty() => {
-                if event_tx.send(Outbound::Audio(Bytes::from(audio))).is_err() {
-                    return Ok(());
-                }
-                continue;
+                cached_audio = Some(audio);
             }
             Ok(_) => {}
             Err(err) => tracing::warn!(error = %err, "failed to read TTS cache"),
         }
 
-        let audio = timeout(
-            SYNTHESIS_TIMEOUT,
-            edge_tts::synthesize_chunk_streaming(
-                endpoint,
-                &chunk.input,
-                &chunk.voice,
-                &chunk.rate,
-                &mut |frame| {
-                    if *stop_rx.borrow() {
-                        return false;
-                    }
-                    event_tx.send(Outbound::Audio(frame)).is_ok()
-                },
-            ),
-        )
-        .await
-        .map_err(|_| {
-            AppError::internal_msg(
-                "Failed to synthesize speech",
-                anyhow::anyhow!("synthesis timed out"),
+        if let Some(audio) = cached_audio {
+            if event_tx.send(Outbound::Audio(Bytes::from(audio))).is_err() {
+                return Ok(());
+            }
+        } else {
+            let synthesis = timeout(
+                SYNTHESIS_TIMEOUT,
+                edge_tts::synthesize_chunk_streaming(
+                    endpoint,
+                    &chunk.input,
+                    &chunk.voice,
+                    &chunk.rate,
+                    &mut |frame| {
+                        if *stop_rx.borrow() || seek_target.load(Ordering::SeqCst) != 0 {
+                            return false;
+                        }
+                        event_tx.send(Outbound::Audio(frame)).is_ok()
+                    },
+                ),
             )
-        })?
-        .map_err(|err| AppError::internal_msg("Failed to synthesize speech", err))?;
+            .await;
 
-        if *stop_rx.borrow() || event_tx.is_closed() {
-            return Ok(());
+            let audio = match synthesis {
+                Ok(Ok(audio)) => audio,
+                // A seek arrived while the chunk was streaming: partial audio is
+                // neither sent further nor cached; jump straight to the target.
+                Ok(Err(EdgeTtsError::Cancelled)) if seek_target.load(Ordering::SeqCst) != 0 => {
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    return Err(AppError::internal_msg("Failed to synthesize speech", err));
+                }
+                Err(_) => {
+                    return Err(AppError::internal_msg(
+                        "Failed to synthesize speech",
+                        anyhow::anyhow!("synthesis timed out"),
+                    ));
+                }
+            };
+
+            if *stop_rx.borrow() || event_tx.is_closed() {
+                return Ok(());
+            }
+            if audio.len() <= MAX_CACHE_BYTES
+                && let Err(err) = redis::cmd("SET")
+                    .arg(&key)
+                    .arg(&audio)
+                    .arg("EX")
+                    .arg(CACHE_TTL_SECONDS)
+                    .query_async::<()>(&mut redis)
+                    .await
+            {
+                tracing::warn!(error = %err, "failed to write TTS cache");
+            }
         }
-        if audio.len() <= MAX_CACHE_BYTES
-            && let Err(err) = redis::cmd("SET")
-                .arg(&key)
-                .arg(&audio)
-                .arg("EX")
-                .arg(CACHE_TTL_SECONDS)
-                .query_async::<()>(&mut redis)
-                .await
+
+        if event_tx
+            .send(Outbound::Control(
+                json!({"type": "chunk_done", "index": index}),
+            ))
+            .is_err()
         {
-            tracing::warn!(error = %err, "failed to write TTS cache");
+            return Ok(());
         }
     }
     Ok(())
@@ -357,6 +458,12 @@ mod tests {
             }
             _ => panic!("expected start"),
         }
+    }
+
+    #[test]
+    fn seek_message_parses_index() {
+        let msg: ClientMessage = serde_json::from_str(r#"{"type":"seek","index":3}"#).unwrap();
+        assert!(matches!(msg, ClientMessage::Seek { index: 3 }));
     }
 
     #[test]

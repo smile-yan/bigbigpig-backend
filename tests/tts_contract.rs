@@ -337,17 +337,21 @@ async fn tts_ws_contract() -> anyhow::Result<()> {
         .await;
     });
 
-    // 1. Streamed playback: started -> binary MP3 -> done.
+    // 1. Streamed playback: started -> chunk_start -> binary MP3 -> chunk_done -> done.
     let frames = ws_play(
         addr,
         "203.0.113.50",
         json!({"type": "start", "input": "你好，世界"}),
     )
     .await;
-    assert_eq!(frames.len(), 3, "unexpected frames: {frames:?}");
-    assert!(matches!(&frames[0], Message::Text(t) if t.contains("\"started\"")));
-    assert!(matches!(&frames[1], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
-    assert!(matches!(&frames[2], Message::Text(t) if t.contains("\"done\"")));
+    assert_eq!(frames.len(), 5, "unexpected frames: {frames:?}");
+    assert!(
+        matches!(&frames[0], Message::Text(t) if t.contains("\"started\"") && t.contains("\"total_chunks\":1"))
+    );
+    assert!(matches!(&frames[1], Message::Text(t) if t.contains("\"chunk_start\"")));
+    assert!(matches!(&frames[2], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
+    assert!(matches!(&frames[3], Message::Text(t) if t.contains("\"chunk_done\"")));
+    assert!(matches!(&frames[4], Message::Text(t) if t.contains("\"done\"")));
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
 
     // 2. Replaying the same text hits Redis and does not call upstream again.
@@ -357,8 +361,8 @@ async fn tts_ws_contract() -> anyhow::Result<()> {
         json!({"type": "start", "input": "你好，世界"}),
     )
     .await;
-    assert_eq!(cached.len(), 3);
-    assert!(matches!(&cached[1], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
+    assert_eq!(cached.len(), 5);
+    assert!(matches!(&cached[2], Message::Binary(b) if b.as_ref() == MOCK_AUDIO));
     assert_eq!(upstream_calls.load(Ordering::SeqCst), 1);
 
     // 3. Validation errors return an in-band 400 without consuming quota.
@@ -409,6 +413,116 @@ async fn tts_ws_contract() -> anyhow::Result<()> {
     )
     .await;
     assert!(matches!(&other_ip.last(), Some(Message::Text(t)) if t.contains("\"done\"")));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn tts_ws_seek_contract() -> anyhow::Result<()> {
+    let (mock, upstream_calls) = start_mock_edge_tts().await;
+    let app = TestApp::start_with(|cfg| {
+        cfg.tts.endpoint = mock;
+        cfg.tts.rate_limit_per_minute = 5;
+        cfg.tts.rate_limit_window_seconds = 60;
+    })
+    .await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = app.router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let mut request = format!("ws://{addr}/api/tts/ws")
+        .into_client_request()
+        .expect("valid ws url");
+    request
+        .headers_mut()
+        .insert("x-real-ip", "203.0.113.70".parse().expect("valid ip"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws handshake");
+
+    // Three chunks: "开头。" (3), 651-char body, "结尾。" (3).
+    let input = format!("开头。{}结尾。", "中".repeat(650) + "。");
+    ws.send(Message::Text(
+        json!({"type": "start", "input": input}).to_string().into(),
+    ))
+    .await?;
+
+    let mut binary_before_seek = 0;
+    match ws.next().await {
+        Some(Ok(Message::Text(text))) if text.contains("\"started\"") => {
+            let started: Value = serde_json::from_str(&text)?;
+            assert_eq!(started["total_chunks"], 3);
+            assert_eq!(started["chunk_chars"], json!([3, 651, 3]));
+            assert_eq!(started["total_chars"], 657);
+        }
+        other => panic!("expected started frame, got {other:?}"),
+    }
+
+    // Wait for chunk 0's audio, then jump ahead to chunk 1.
+    while binary_before_seek == 0 {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await? {
+            Some(Ok(Message::Binary(bytes))) => {
+                assert_eq!(bytes.as_ref(), MOCK_AUDIO);
+                binary_before_seek += 1;
+            }
+            Some(Ok(Message::Text(text))) => assert!(!text.contains("\"error\"")),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    ws.send(Message::Text(
+        json!({"type": "seek", "index": 1}).to_string().into(),
+    ))
+    .await?;
+
+    let mut seeked_indices = Vec::new();
+    let mut binary_after_first_seek = 0;
+    let mut requested_second_seek = false;
+    while let Ok(Some(Ok(message))) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await
+    {
+        match message {
+            Message::Binary(bytes) => {
+                assert_eq!(bytes.as_ref(), MOCK_AUDIO);
+                binary_after_first_seek += 1;
+                if seeked_indices == vec![1] && !requested_second_seek {
+                    requested_second_seek = true;
+                    // Jump back to the already-synthesized chunk 0 (Redis hit).
+                    ws.send(Message::Text(
+                        json!({"type": "seek", "index": 0}).to_string().into(),
+                    ))
+                    .await?;
+                }
+            }
+            Message::Text(text) => {
+                let value: Value = serde_json::from_str(&text)?;
+                match value["type"].as_str() {
+                    Some("seeked") => {
+                        seeked_indices.push(value["index"].as_u64().unwrap());
+                    }
+                    Some("done") => break,
+                    Some("error") => panic!("unexpected error frame: {value}"),
+                    _ => {}
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    assert_eq!(seeked_indices, vec![1, 0]);
+    assert!(binary_after_first_seek >= 3);
+    // Chunk 0 + chunk 1 + chunk 2 were each synthesized once; replaying chunks
+    // 0 and 1 after the second seek was served from the Redis MP3 cache.
+    assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
+    let _ = ws.close(None).await;
 
     Ok(())
 }
