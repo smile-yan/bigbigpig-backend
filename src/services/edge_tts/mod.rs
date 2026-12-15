@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use rand::RngExt;
 use thiserror::Error;
+use tokio::sync::watch;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -31,9 +32,10 @@ const OUTPUT_FORMAT: &str = "audio-24khz-48kbitrate-mono-mp3";
 const MAX_CHUNK_BYTES: usize = 4096;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(60);
-/// A chunk that fails before any audio arrives is retried once; the service
-/// occasionally drops fresh connections (rate limiting).
-const MAX_ATTEMPTS: usize = 2;
+/// A chunk that fails before any audio arrives is retried with a short backoff;
+/// the service occasionally drops or stalls fresh connections (rate limiting).
+const MAX_ATTEMPTS: usize = 3;
+const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Error)]
 pub enum EdgeTtsError {
@@ -255,7 +257,7 @@ pub async fn synthesize_with(
 
     let mut audio = Vec::new();
     for chunk in &chunks {
-        let bytes = synthesize_chunk(endpoint, chunk, voice, rate, &mut |_| true).await?;
+        let bytes = synthesize_chunk(endpoint, chunk, voice, rate, None, &mut |_| true).await?;
         audio.extend_from_slice(&bytes);
     }
     Ok(audio)
@@ -265,18 +267,38 @@ pub async fn synthesize_with(
 /// as soon as the service emits it, while also collecting the full chunk
 /// bytes so the caller can cache them. `on_audio` returns `false` once the
 /// downstream client has gone away, aborting the upstream request early.
+/// `cancel` interrupts an in-flight connect/read even while the upstream is
+/// silent (e.g. when the user seeks during a slow cross-border response).
 pub async fn synthesize_chunk_streaming(
     endpoint: Option<&str>,
     text: &str,
     voice: &str,
     rate: &str,
+    cancel: Option<&mut watch::Receiver<()>>,
     on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
 ) -> Result<Vec<u8>, EdgeTtsError> {
     let cleaned = xml_escape(&remove_incompatible_characters(text));
     if cleaned.trim().is_empty() {
         return Err(EdgeTtsError::NoAudioReceived);
     }
-    synthesize_chunk(endpoint, &cleaned, voice, rate, on_audio).await
+    synthesize_chunk(endpoint, &cleaned, voice, rate, cancel, on_audio).await
+}
+
+/// Await `fut`, returning [`EdgeTtsError::Cancelled`] immediately if a cancel
+/// signal was already sent (or the sender was dropped) or arrives while waiting.
+async fn or_cancel<T>(
+    fut: impl std::future::Future<Output = T>,
+    cancel: &mut Option<&mut watch::Receiver<()>>,
+) -> Result<T, EdgeTtsError> {
+    if let Some(rx) = cancel.as_deref_mut() {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => Err(EdgeTtsError::Cancelled),
+            out = fut => Ok(out),
+        }
+    } else {
+        Ok(fut.await)
+    }
 }
 
 async fn synthesize_chunk(
@@ -284,25 +306,42 @@ async fn synthesize_chunk(
     text_escaped: &str,
     voice: &str,
     rate: &str,
+    mut cancel: Option<&mut watch::Receiver<()>>,
     on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
 ) -> Result<Vec<u8>, EdgeTtsError> {
     let mut attempt = 0;
     loop {
         attempt += 1;
         let mut emitted = false;
-        match run_chunk(endpoint, text_escaped, voice, rate, &mut |bytes| {
-            emitted = true;
-            on_audio(bytes)
-        })
+        match run_chunk(
+            endpoint,
+            text_escaped,
+            voice,
+            rate,
+            cancel.as_deref_mut(),
+            &mut |bytes| {
+                emitted = true;
+                on_audio(bytes)
+            },
+        )
         .await
         {
             Ok(audio) => return Ok(audio),
             // Only retry when nothing was emitted yet: once audio frames have
             // reached the client, replaying the chunk would duplicate speech.
-            Err(err @ (EdgeTtsError::ClosedBeforeAudio | EdgeTtsError::Connect(_)))
-                if !emitted && attempt < MAX_ATTEMPTS =>
+            Err(err)
+                if !emitted
+                    && attempt < MAX_ATTEMPTS
+                    && matches!(
+                        err,
+                        EdgeTtsError::ClosedBeforeAudio
+                            | EdgeTtsError::Connect(_)
+                            | EdgeTtsError::IncompleteAudio
+                            | EdgeTtsError::TimedOut
+                    ) =>
             {
                 tracing::warn!(error = %err, attempt, "retrying TTS chunk after connection failure");
+                or_cancel(tokio::time::sleep(RETRY_BACKOFF), &mut cancel).await?;
             }
             Err(err) => return Err(err),
         }
@@ -314,6 +353,7 @@ async fn run_chunk(
     text_escaped: &str,
     voice: &str,
     rate: &str,
+    mut cancel: Option<&mut watch::Receiver<()>>,
     on_audio: &mut (dyn FnMut(Bytes) -> bool + Send),
 ) -> Result<Vec<u8>, EdgeTtsError> {
     let mut request = wss_url(endpoint)
@@ -342,10 +382,13 @@ async fn run_chunk(
             .expect("static header value"),
     );
 
-    let (mut ws, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
-        .await
-        .map_err(|_| EdgeTtsError::TimedOut)?
-        .map_err(EdgeTtsError::Connect)?;
+    let (mut ws, _) = or_cancel(
+        timeout(CONNECT_TIMEOUT, connect_async(request)),
+        &mut cancel,
+    )
+    .await?
+    .map_err(|_| EdgeTtsError::TimedOut)?
+    .map_err(EdgeTtsError::Connect)?;
 
     ws.send(Message::Text(speech_config_message().into()))
         .await
@@ -358,8 +401,8 @@ async fn run_chunk(
 
     let mut audio = Vec::new();
     loop {
-        let message = timeout(RECEIVE_TIMEOUT, ws.next())
-            .await
+        let message = or_cancel(timeout(RECEIVE_TIMEOUT, ws.next()), &mut cancel)
+            .await?
             .map_err(|_| EdgeTtsError::TimedOut)?
             .ok_or(EdgeTtsError::ClosedBeforeAudio)?
             .map_err(EdgeTtsError::Connect)?;
@@ -527,5 +570,97 @@ mod tests {
             xml_escape("a<b>&'c'\"d\""),
             "a&lt;b&gt;&amp;&apos;c&apos;&quot;d&quot;"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_stalled_upstream_without_waiting_for_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}/edge/v1", listener.local_addr().expect("addr"));
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let _ = ws.next().await; // speech.config
+            let _ = ws.next().await; // ssml
+            ws.send(Message::Text(
+                "X-RequestId:00000000000000000000000000000000\r\nPath:turn.start\r\n\r\n".into(),
+            ))
+            .await
+            .expect("send turn.start");
+            // Stall forever: never send audio or turn.end.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(());
+        let started = tokio::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            synthesize_chunk_streaming(
+                Some(&url),
+                "你好",
+                "zh-CN-XiaoxiaoNeural",
+                "+0%",
+                Some(&mut cancel_rx),
+                &mut |_| true,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_tx.send(()).expect("send cancel");
+
+        let result = handle.await.expect("join");
+        assert!(matches!(result, Err(EdgeTtsError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn retries_closed_before_audio_then_succeeds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("ws://{}/edge/v1", listener.local_addr().expect("addr"));
+        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("handshake");
+                    let _ = ws.next().await;
+                    let _ = ws.next().await;
+                    if n == 0 {
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    let headers = b"Path:audio\r\nContent-Type:audio/mpeg\r\n";
+                    let mut frame = Vec::with_capacity(2 + headers.len() + 4);
+                    frame.extend_from_slice(&(headers.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(headers);
+                    frame.extend_from_slice(b"MP3!");
+                    ws.send(Message::Binary(frame.into())).await.unwrap();
+                    ws.send(Message::Text("Path:turn.end\r\n\r\n".into()))
+                        .await
+                        .unwrap();
+                    let _ = ws.close(None).await;
+                });
+            }
+        });
+
+        let audio = synthesize_chunk_streaming(
+            Some(&url),
+            "你好",
+            "zh-CN-XiaoxiaoNeural",
+            "+0%",
+            None,
+            &mut |_| true,
+        )
+        .await
+        .expect("retry should succeed");
+        assert_eq!(audio, b"MP3!");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

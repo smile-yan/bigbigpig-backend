@@ -167,6 +167,9 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
     // Stores `chunk_index + 1` so 0 means "no pending seek"; the latest seek
     // always supersedes earlier ones, including one in-flight upstream chunk.
     let seek_target = Arc::new(AtomicUsize::new(0));
+    // Bumped on every seek so a stalled upstream connect/read can be aborted
+    // immediately instead of waiting for the next audio frame from Microsoft.
+    let (seek_cancel_tx, seek_cancel_rx) = watch::channel(());
     let synth_state = state.clone();
     let synth_seek = seek_target.clone();
     let synth_task = tokio::spawn(async move {
@@ -177,6 +180,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
             &event_tx,
             &mut stop_rx,
             synth_seek,
+            seek_cancel_rx,
         )
         .await;
         let event = match outcome {
@@ -194,6 +198,9 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                         if ws_tx.send(Message::Binary(bytes)).await.is_err() {
                             break;
                         }
+                        // Large cached chunks can fill the socket buffer without yielding;
+                        // let the runtime poll ws_rx so seek/stop frames are not starved.
+                        tokio::task::yield_now().await;
                     }
                     Some(Outbound::Control(value)) => {
                         if send_json(&mut ws_tx, &value).await.is_err() {
@@ -228,6 +235,7 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
                                 if total_chunks > 0 {
                                     let target = index.min(total_chunks - 1).saturating_add(1);
                                     seek_target.store(target, Ordering::SeqCst);
+                                    let _ = seek_cancel_tx.send(());
                                 }
                             }
                             Ok(ClientMessage::Start { .. }) => {}
@@ -252,6 +260,10 @@ async fn handle_socket(socket: WebSocket, state: SharedState, ip: String) {
     let _ = ws_tx.send(Message::Close(None)).await;
 }
 
+/// Brief pause after aborting an upstream stream mid-chunk so an immediate
+/// reconnect for the seek target does not trip Edge TTS connection throttling.
+const SEEK_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
 async fn stream_article(
     state: &SharedState,
     prepared: PreparedTts,
@@ -259,10 +271,12 @@ async fn stream_article(
     event_tx: &mpsc::UnboundedSender<Outbound>,
     stop_rx: &mut watch::Receiver<bool>,
     seek_target: Arc<AtomicUsize>,
+    mut seek_cancel_rx: watch::Receiver<()>,
 ) -> Result<(), AppError> {
     let endpoint = (!state.cfg.tts.endpoint.is_empty()).then_some(state.cfg.tts.endpoint.as_str());
     let total_chunks = chunks.len();
     let mut next_index = 0;
+    let mut cancelled_mid_stream = false;
 
     while next_index < total_chunks {
         if *stop_rx.borrow() || event_tx.is_closed() {
@@ -270,6 +284,9 @@ async fn stream_article(
         }
 
         let pending_seek = seek_target.swap(0, Ordering::SeqCst);
+        // Mark any consumed seek as seen on the base receiver before cloning it
+        // for the next chunk; Receiver::clone() otherwise copies unseen versions.
+        seek_cancel_rx.borrow_and_update();
         if pending_seek > 0 {
             next_index = (pending_seek - 1).min(total_chunks - 1);
             if event_tx
@@ -280,6 +297,13 @@ async fn stream_article(
                 .is_err()
             {
                 return Ok(());
+            }
+            if cancelled_mid_stream {
+                cancelled_mid_stream = false;
+                tokio::select! {
+                    _ = tokio::time::sleep(SEEK_RECONNECT_DELAY) => {}
+                    _ = stop_rx.changed() => return Ok(()),
+                }
             }
         }
 
@@ -322,6 +346,8 @@ async fn stream_article(
                 return Ok(());
             }
         } else {
+            // Fresh receiver for this chunk: any newer seek interrupts connect/read.
+            let mut chunk_cancel = seek_cancel_rx.clone();
             let synthesis = timeout(
                 SYNTHESIS_TIMEOUT,
                 edge_tts::synthesize_chunk_streaming(
@@ -329,6 +355,7 @@ async fn stream_article(
                     &chunk.input,
                     &chunk.voice,
                     &chunk.rate,
+                    Some(&mut chunk_cancel),
                     &mut |frame| {
                         if *stop_rx.borrow() || seek_target.load(Ordering::SeqCst) != 0 {
                             return false;
@@ -344,6 +371,7 @@ async fn stream_article(
                 // A seek arrived while the chunk was streaming: partial audio is
                 // neither sent further nor cached; jump straight to the target.
                 Ok(Err(EdgeTtsError::Cancelled)) if seek_target.load(Ordering::SeqCst) != 0 => {
+                    cancelled_mid_stream = true;
                     continue;
                 }
                 Ok(Err(err)) => {
