@@ -25,11 +25,254 @@ use regex::Regex;
 /// Render Markdown exactly like `utils.MarkdownToHTML`.
 pub fn render(markdown: &str) -> String {
     let markdown = preserve_empty_image_titles(markdown);
+    let (markdown, protected_svgs) = preserve_svg_blocks(&markdown);
     let html = render_comrak(&markdown);
     // The sentinel only exists until here; in code spans/raw HTML the
     // surrounding quote entities are already correct, so dropping it restores
     // the original text.
-    post_process(&html).replace(empty_title_sentinel(), "")
+    let html = post_process(&html).replace(empty_title_sentinel(), "");
+    restore_svg_blocks(&html, &protected_svgs)
+}
+
+struct ProtectedSvg {
+    token: String,
+    svg: String,
+}
+
+/// CommonMark HTML blocks (type 6/7) end at the first blank line. Inline SVG
+/// diagrams routinely use blank lines between groups of shapes; once the HTML
+/// block ends, the indented shapes that follow are parsed as indented code
+/// blocks (`<pre><code>`) or paragraphs (`<p>`). The browser's HTML5 parser
+/// ejects `<pre>`/`<p>` from the SVG namespace, so the diagram fails to render.
+/// Pull block-level `<svg>...</svg>` spans out before parsing and restore them
+/// verbatim afterwards (which also shields them from `post_process` regexes).
+fn preserve_svg_blocks(markdown: &str) -> (String, Vec<ProtectedSvg>) {
+    use rand::RngExt;
+
+    let mut spans = Vec::new();
+    let mut fence: Option<Fence> = None;
+    let mut offset = 0;
+
+    for line_with_ending in markdown.split_inclusive('\n') {
+        let line = line_with_ending
+            .strip_suffix("\r\n")
+            .or_else(|| line_with_ending.strip_suffix('\n'))
+            .unwrap_or(line_with_ending);
+
+        if let Some(active) = fence {
+            if is_closing_fence(line, active) {
+                fence = None;
+            }
+        } else if let Some(opening) = parse_fence_marker(line) {
+            fence = Some(opening);
+        } else if let Some(lt) = svg_open_on_line(line) {
+            let start = offset + lt;
+            if let Some(end) = find_svg_end(markdown, start) {
+                spans.push((start, end));
+            }
+        }
+
+        offset += line_with_ending.len();
+    }
+
+    if spans.is_empty() {
+        return (markdown.to_owned(), Vec::new());
+    }
+
+    let mut protected = Vec::with_capacity(spans.len());
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0;
+    for (index, (start, end)) in spans.into_iter().enumerate() {
+        // Keep CRLF normalization identical to comrak's raw HTML output.
+        let svg = markdown[start..end].replace("\r\n", "\n");
+        // Pure alphanumeric token: no `*`/`_` (emphasis), `--`/`...` (smart
+        // punctuation), `<`/`&` (HTML/entities) or URL-like text (linkify).
+        let token = format!(
+            "SMILEYANSVGBLOCK{index}{:016x}END",
+            rand::rng().random::<u64>()
+        );
+        out.push_str(&markdown[cursor..start]);
+        out.push_str("\n\n");
+        out.push_str(&token);
+        out.push_str("\n\n");
+        cursor = end;
+        protected.push(ProtectedSvg { token, svg });
+    }
+    out.push_str(&markdown[cursor..]);
+    (out, protected)
+}
+
+fn restore_svg_blocks(html: &str, protected: &[ProtectedSvg]) -> String {
+    if protected.is_empty() {
+        return html.to_owned();
+    }
+    let mut out = html.to_owned();
+    for item in protected {
+        let paragraph = format!(r#"<p class="article-p">{}</p>"#, item.token);
+        if out.contains(&paragraph) {
+            out = out.replace(&paragraph, &item.svg);
+        } else {
+            out = out.replace(&item.token, &item.svg);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Fence {
+    marker: u8,
+    len: usize,
+}
+
+fn parse_fence_marker(line: &str) -> Option<Fence> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < 3 && i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let marker = *bytes.get(i)?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == marker {
+        i += 1;
+    }
+    if i - start < 3 || (marker == b'`' && line[i..].contains('`')) {
+        return None;
+    }
+    Some(Fence {
+        marker,
+        len: i - start,
+    })
+}
+
+fn is_closing_fence(line: &str, fence: Fence) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < 3 && i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i] == fence.marker {
+        i += 1;
+    }
+    i - start >= fence.len && line[i..].trim().is_empty()
+}
+
+/// Byte offset of `<svg` when it starts a line (allowing up to 3 spaces, just
+/// like CommonMark HTML blocks; 4+ spaces is an indented code block).
+fn svg_open_on_line(line: &str) -> Option<usize> {
+    let lt = line.len() - line.trim_start_matches(' ').len();
+    if lt > 3 {
+        return None;
+    }
+    match scan_markup_tag(line, lt) {
+        Some((TagKind::Open { .. }, _)) => Some(lt),
+        _ => None,
+    }
+}
+
+fn find_svg_end(markdown: &str, open_start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut cursor = open_start;
+    while let Some(lt_rel) = markdown[cursor..].find('<') {
+        let lt = cursor + lt_rel;
+        let Some((kind, end)) = scan_markup_tag(markdown, lt) else {
+            cursor = lt + 1;
+            continue;
+        };
+        match kind {
+            TagKind::Open {
+                self_closing: false,
+            } => depth += 1,
+            TagKind::Open { self_closing: true } | TagKind::Other => {}
+            TagKind::Close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(end);
+                }
+            }
+        }
+        cursor = end;
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
+enum TagKind {
+    Open { self_closing: bool },
+    Close,
+    Other,
+}
+
+fn scan_markup_tag(src: &str, lt: usize) -> Option<(TagKind, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(lt) != Some(&b'<') {
+        return None;
+    }
+    let rest = &src[lt..];
+    if let Some(after) = rest.strip_prefix("<!--") {
+        return Some((TagKind::Other, lt + after.find("-->")? + 3));
+    }
+    if let Some(after) = rest.strip_prefix("<![CDATA[") {
+        return Some((TagKind::Other, lt + after.find("]]>")? + 3));
+    }
+    if let Some(after) = rest.strip_prefix("<?") {
+        return Some((TagKind::Other, lt + after.find("?>")? + 2));
+    }
+    if rest.starts_with("<!") {
+        return Some((TagKind::Other, lt + rest.find('>')? + 1));
+    }
+
+    let mut i = lt + 1;
+    let mut is_close = false;
+    if bytes.get(i) == Some(&b'/') {
+        is_close = true;
+        i += 1;
+    }
+    while bytes.get(i).is_some_and(|b| b.is_ascii_whitespace()) {
+        i += 1;
+    }
+    let name_start = i;
+    while bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+    {
+        i += 1;
+    }
+    if name_start == i {
+        return None;
+    }
+    let name = &src[name_start..i];
+
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            let mut j = i;
+            while j > name_start && bytes[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            let self_closing = !is_close && j > name_start && bytes[j - 1] == b'/';
+            let kind = if !name.eq_ignore_ascii_case("svg") {
+                TagKind::Other
+            } else if is_close {
+                TagKind::Close
+            } else {
+                TagKind::Open { self_closing }
+            };
+            return Some((kind, i + 1));
+        }
+        i += 1;
+    }
+    None
 }
 
 /// comrak's AST cannot distinguish `![alt](url)` from `![alt](url "")`; it
@@ -66,6 +309,9 @@ fn render_comrak(markdown: &str) -> String {
     options.extension.strikethrough = true;
     options.extension.autolink = true;
     options.extension.tasklist = true;
+    // Chinese prose puts `**` right next to CJK punctuation and characters
+    // (e.g. `。**下一句`), which CommonMark's flanking rules leave literal.
+    options.extension.cjk_friendly_emphasis = true;
     // goldmark's Typographer extension.
     options.parse.smart = true;
     // goldmark's `html.WithUnsafe()`: raw HTML and SVG pass through.
@@ -376,5 +622,131 @@ mod tests {
     #[test]
     fn empty_markdown_is_empty_html() {
         assert_eq!(render(""), "");
+    }
+
+    #[test]
+    fn cjk_friendly_emphasis_renders_bold_around_chinese_punctuation() {
+        let html = render(
+            "但如果你打算听《红楼梦》，前五回恰恰是最值得先弄懂的部分。**它不是普通的开篇铺垫，而是一张提前画好的故事地图。**贾宝玉和林黛玉为什么一见如故。\n\n\
+             这里顺便分清两个设定：**神瑛侍者是贾宝玉的前身，而补天剩下的石头变成了通灵宝玉。**所以宝黛初见时觉得彼此眼熟。\n\n\
+             他说**“重点在这里”**，以及~~**删除线。**~~紧跟下文。",
+        );
+        assert!(
+            html.contains("<strong class=\"article-strong\">它不是普通的开篇铺垫，而是一张提前画好的故事地图。</strong>贾宝玉"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<strong class=\"article-strong\">神瑛侍者是贾宝玉的前身，而补天剩下的石头变成了通灵宝玉。</strong>所以"),
+            "{html}"
+        );
+        assert!(
+            html.contains("他说<strong class=\"article-strong\">“重点在这里”</strong>，"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<del><strong class=\"article-strong\">删除线。</strong></del>紧跟下文"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn cjk_friendly_emphasis_ignores_code_spans_and_fenced_blocks() {
+        let html = render("行内 `**不是粗体。**代码` 和\n\n```\n**代码块。**不变\n```\n");
+        assert!(html.contains("<code>**不是粗体。**代码</code>"), "{html}");
+        assert!(html.contains("**代码块。**不变"), "{html}");
+    }
+
+    #[test]
+    fn svg_with_blank_lines_and_indented_shapes_renders_intact() {
+        let svg = concat!(
+            "<svg viewBox=\"0 0 100 100\" width=\"100%\" xmlns=\"http://www.w3.org/2000/svg\">\n",
+            "  <defs>\n",
+            "    <marker id=\"arrow\" viewBox=\"0 0 10 10\"><path d=\"M0 0L10 5L0 10z\"/></marker>\n",
+            "  </defs>\n",
+            "\n",
+            "  <!-- 注释里的文字不影响解析 -->\n",
+            "  <g font-size=\"12\">\n",
+            "    <rect x=\"1\" y=\"1\" width=\"20\" height=\"10\" marker-end=\"url(#arrow)\"/>\n",
+            "\n",
+            "    <rect x=\"1\" y=\"20\" width=\"20\" height=\"10\"/>\n",
+            "    <text x=\"30\" y=\"28\">第二行节点</text>\n",
+            "\n",
+            "    <svg x=\"60\" y=\"1\" width=\"20\" height=\"20\"><circle cx=\"10\" cy=\"10\" r=\"5\"/></svg>\n",
+            "  </g>\n",
+            "</svg>",
+        );
+        let markdown = format!("## 学习路线\n\n{svg}\n\n下一节正文。\n");
+        let html = render(&markdown);
+
+        assert!(html.contains(svg), "{html}");
+        let start = html.find("<svg").expect("svg present");
+        let end = html.find("</svg>").expect("svg closed") + "</svg>".len();
+        let rendered_svg = &html[start..end];
+        assert!(!rendered_svg.contains("<pre"), "{html}");
+        assert!(!rendered_svg.contains("<p>"), "{html}");
+        assert!(!rendered_svg.contains("<p "), "{html}");
+        assert!(
+            html.contains("<h2 class=\"article-h2\">学习路线</h2>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<p class=\"article-p\">下一节正文。</p>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn svg_block_preserves_raw_text_from_smart_punctuation_and_post_process() {
+        let svg =
+            "<svg width=\"100\" height=\"30\"><text x=\"1\" y=\"20\">a -- b ... \"c\"</text></svg>";
+        let html = render(&format!("{svg}\n"));
+        assert_eq!(html, format!("{svg}\n"));
+    }
+
+    #[test]
+    fn svg_comment_with_closing_tag_does_not_end_block_early() {
+        let svg = "<svg width=\"10\" height=\"10\">\n<!-- </svg> -->\n\n  <rect width=\"5\" height=\"5\"/>\n</svg>";
+        let html = render(&format!("{svg}\n"));
+        assert_eq!(html, format!("{svg}\n"));
+    }
+
+    #[test]
+    fn svg_inside_fenced_or_indented_code_blocks_is_not_extracted() {
+        let fenced = "```html\n<svg width=\"10\">\n\n    <rect width=\"5\"/>\n</svg>\n```\n";
+        let html = render(fenced);
+        assert!(html.contains("&lt;svg width=&quot;10&quot;&gt;"), "{html}");
+        assert!(
+            html.contains("<pre class=\"language-html line-numbers\">"),
+            "{html}"
+        );
+
+        let indented = "示例：\n\n    <svg width=\"10\">\n      <rect width=\"5\"/>\n    </svg>\n";
+        let html = render(indented);
+        assert!(html.contains("&lt;svg width=&quot;10&quot;&gt;"), "{html}");
+        assert!(html.contains("<pre class=\"line-numbers\">"), "{html}");
+    }
+
+    #[test]
+    fn unclosed_svg_is_left_untouched() {
+        let markdown = "<svg width=\"10\">\n\n正文段落。\n";
+        let html = render(markdown);
+        assert!(
+            html.contains("<p class=\"article-p\">正文段落。</p>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn single_line_and_inline_svgs_render_normally() {
+        let single = "<svg width=\"10\" height=\"10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>";
+        assert_eq!(render(single), format!("{single}\n"));
+
+        let inline = render(
+            "图标 <svg width=\"10\" height=\"10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg> 结束",
+        );
+        assert_eq!(
+            inline,
+            "<p class=\"article-p\">图标 <svg width=\"10\" height=\"10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg> 结束</p>\n"
+        );
     }
 }
